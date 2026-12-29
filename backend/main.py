@@ -18,7 +18,8 @@ import base64
 import html as html_lib
 import re
 import time
-from datetime import datetime, timedelta, date
+from datetime import datetime, timedelta, date, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Optional
 
@@ -33,6 +34,10 @@ import httpx
 import jwt
 import boto3
 from botocore.exceptions import ClientError
+try:
+    from .employment_contract import build_sections, render_pdf, ContractError
+except ImportError:
+    from employment_contract import build_sections, render_pdf, ContractError
 try:
     from .academy_content import MODULES as ACADEMY_MODULES
 except ImportError:
@@ -202,6 +207,9 @@ class EmployeeDocument(SQLModel, table=True):
     signature_png: str = ""
     signed_ip: str = ""
     signed_agent: str = ""
+    contract: str = ""                    # JSON met de tekst van een in het portaal opgesteld contract
+    verification: str = ""                # JSON: uitkomst van de identiteitscontrole (geen beelden)
+    seal: str = ""                        # HMAC over alles wat bij de ondertekening hoort
 
 class EmployeeDocumentData(SQLModel, table=True):
     """Bestandsinhoud; in de database (achter inlog), niet in /uploads (publiek)."""
@@ -578,6 +586,9 @@ def create_tables():
         "ALTER TABLE customer ADD COLUMN twofa_code_expires TIMESTAMP",
         "ALTER TABLE customer ADD COLUMN academy_welcomed_at TIMESTAMP",
         "ALTER TABLE customer ADD COLUMN employee_status VARCHAR NOT NULL DEFAULT ''",
+        "ALTER TABLE employeedocument ADD COLUMN contract VARCHAR NOT NULL DEFAULT ''",
+        "ALTER TABLE employeedocument ADD COLUMN verification VARCHAR NOT NULL DEFAULT ''",
+        "ALTER TABLE employeedocument ADD COLUMN seal VARCHAR NOT NULL DEFAULT ''",
     ):
         try:
             with engine.connect() as conn:
@@ -4497,6 +4508,10 @@ def academy_signoff(body: dict, customer_id: int = Depends(verify_token), db: Se
 HR_EMAILS = {e.strip().lower() for e in os.getenv("HR_EMAILS", "r.muller@mixmate.nl,h.louwrink@mixmate.nl").split(",") if e.strip()}
 DOC_MAX_BYTES = 10 * 1024 * 1024
 
+def _amsterdam(d: datetime) -> str:
+    local = d.replace(tzinfo=timezone.utc).astimezone(ZoneInfo("Europe/Amsterdam"))
+    return local.strftime("%d-%m-%Y om %H:%M")
+
 def _is_hr(c: Customer) -> bool:
     return _is_staff(c) and c.email.lower() in HR_EMAILS
 
@@ -4513,8 +4528,9 @@ def _doc_for(doc_id: int, user: Customer, db: Session) -> EmployeeDocument:
     return doc
 
 def _doc_dict(d: EmployeeDocument) -> dict:
-    return {k: getattr(d, k) for k in ("id", "title", "filename", "needs_signature", "uploaded_by", "uploaded_at",
-                                        "viewed_at", "signed_at", "signed_name", "sha256")}
+    return {**{k: getattr(d, k) for k in ("id", "title", "filename", "needs_signature", "uploaded_by", "uploaded_at",
+                                           "viewed_at", "signed_at", "signed_name", "sha256")},
+            "sections": json.loads(d.contract)["sections"] if d.contract else None}
 
 def _documents_of(person_id: int, db: Session) -> list:
     rows = db.exec(select(EmployeeDocument).where(EmployeeDocument.customer_id == person_id)
@@ -4543,7 +4559,11 @@ async def upload_document(person_id: int, file: UploadFile = File(...), title: s
     if not data.startswith(b"%PDF-"):
         raise HTTPException(status_code=400, detail="Upload een PDF-bestand")
     filename = re.sub(r"[^\w. -]", "_", Path(file.filename or "document.pdf").name)[:120]
-    doc = EmployeeDocument(customer_id=person.id, title=(title.strip() or filename)[:120], filename=filename,
+    return await _store_document(db, hr, person, (title.strip() or filename)[:120], filename, data, sign)
+
+async def _store_document(db: Session, hr: Customer, person: Customer, title: str, filename: str,
+                          data: bytes, sign: bool, contract: str = "") -> dict:
+    doc = EmployeeDocument(customer_id=person.id, title=title, filename=filename, contract=contract,
                            sha256=hashlib.sha256(data).hexdigest(), needs_signature=sign, uploaded_by=hr.name or hr.email)
     db.add(doc)
     db.commit()
@@ -4557,6 +4577,7 @@ async def upload_document(person_id: int, file: UploadFile = File(...), title: s
             + (_mail_p("Dit document vraagt om je handtekening.") + _mail_list([
                    "Log in op de Academy en open <b>Mijn dossier</b>.",
                    "Open het document en lees het helemaal door. Heb je vragen, stel ze eerst aan je leidinggevende.",
+                   "Houd je ID-kaart, paspoort of rijbewijs en je telefoon bij de hand: je doet een korte controle van je ID en gezicht. De beelden blijven op je eigen apparaat.",
                    "Ben je akkoord? Zet je handtekening en bevestig met een code uit je authenticator-app."], ordered=True)
                if sign else _mail_p("Je kunt het inzien onder <b>Mijn dossier</b>. Ondertekenen is niet nodig."))
             + _mail_p("Om je privacy te beschermen sturen we het document zelf niet mee in deze mail.")
@@ -4564,6 +4585,29 @@ async def upload_document(person_id: int, file: UploadFile = File(...), title: s
             + _mail_p("Met vriendelijke groet,<br>Team MIXMATE"))
     mailed = await _resend(person.email, "Er staat een document voor je klaar — MIXMATE", _email_html(body))
     return {**_doc_dict(doc), "mailed": mailed}
+
+class ContractIn(SQLModel):
+    title: str = "Arbeidsovereenkomst"
+    preview: bool = False
+    fields: dict
+
+@app.post("/api/academy/team/{person_id}/contract")
+async def create_contract(person_id: int, body: ContractIn, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    hr = _hr_user(customer_id, db)
+    person = db.get(Customer, person_id)
+    if not person or not (_is_staff(person) or person.employee_status == "active"):
+        raise HTTPException(status_code=404, detail="Medewerker niet gevonden")
+    try:
+        sections = build_sections(body.fields)
+    except ContractError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    title = body.title.strip()[:120] or "Arbeidsovereenkomst"
+    offered = f"Aangeboden namens de werkgever door {hr.name or hr.email} op {_amsterdam(datetime.utcnow())}."
+    data = render_pdf(title, sections, offered)
+    if body.preview:
+        return Response(data, media_type="application/pdf", headers={"Cache-Control": "private, no-store"})
+    return await _store_document(db, hr, person, title, "arbeidsovereenkomst.pdf", data, True,
+                                 json.dumps({"sections": sections, "offered": offered}, ensure_ascii=False))
 
 @app.get("/api/academy/documents/{doc_id}/file")
 def document_file(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
@@ -4576,23 +4620,74 @@ def document_file(doc_id: int, customer_id: int = Depends(verify_token), db: Ses
         doc.viewed_at = datetime.utcnow()
         db.add(doc)
         db.commit()
-    return Response(row.data, media_type="application/pdf", headers={
+    data = row.data
+    if doc.signed_at and doc.contract:      # getekend contract: met handtekening en bewijs erin
+        c = json.loads(doc.contract)
+        data = render_pdf(doc.title, c["sections"], c["offered"], {
+            "name": doc.signed_name, "email": doc.signed_email, "when": _amsterdam(doc.signed_at), "signature": doc.signature_png,
+            "lines": ["Identiteit gecontroleerd (identiteitsbewijs en gezicht), bevestigd met een code uit de authenticator-app.",
+                      f"IP-adres: {doc.signed_ip}", f"Vingerafdruk van de aangeboden versie (SHA-256): {doc.sha256}", f"Zegel: {doc.seal}"]})
+    return Response(data, media_type="application/pdf", headers={
         "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
 
-@app.post("/api/academy/documents/{doc_id}/sign")
-async def sign_document(doc_id: int, body: dict, request: Request,
-                        customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
-    user = _academy_user(customer_id, db)
+# Zelfde drempels als bij de artiestencontracten van BASSLINE
+FACE_MATCH_MAX_DISTANCE = 0.55
+SIGN_MIN_SECONDS, SIGN_MAX_SECONDS = 15, 45 * 60
+
+def _sign_ticket(doc: EmployeeDocument, started: int) -> str:
+    mac = hmac.new(JWT_SECRET.encode(), f"sign:{doc.id}.{doc.sha256}.{started}".encode(), hashlib.sha256).hexdigest()
+    return f"{started}.{mac}"
+
+def _ticket_age(ticket, doc: EmployeeDocument) -> Optional[float]:
+    try:
+        started = int(str(ticket).split(".")[0])
+    except ValueError:
+        return None
+    return time.time() - started if hmac.compare_digest(str(ticket), _sign_ticket(doc, started)) else None
+
+def _seal(doc: EmployeeDocument) -> str:
+    body = json.dumps([doc.id, doc.sha256, doc.signed_name, doc.signed_email, doc.signed_at.isoformat(), doc.signed_ip,
+                       hashlib.sha256(doc.signature_png.encode()).hexdigest(), doc.verification, doc.contract], ensure_ascii=False)
+    return hmac.new(JWT_SECRET.encode(), b"seal:" + body.encode(), hashlib.sha256).hexdigest()
+
+def _own_open_document(doc_id: int, user: Customer, db: Session) -> EmployeeDocument:
     doc = db.get(EmployeeDocument, doc_id)
     if not doc or doc.customer_id != user.id:        # alleen de medewerker zelf tekent, ook HR niet namens
         raise HTTPException(status_code=404, detail="Document niet gevonden")
     if not doc.needs_signature or doc.signed_at:
         raise HTTPException(status_code=400, detail="Dit document hoeft niet (meer) ondertekend te worden")
-    if not doc.viewed_at:
+    if not doc.viewed_at and not doc.contract:
         raise HTTPException(status_code=400, detail="Open en lees eerst het document")
+    return doc
+
+@app.post("/api/academy/documents/{doc_id}/start")
+def start_signing(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    doc = _own_open_document(doc_id, _academy_user(customer_id, db), db)
+    if not doc.viewed_at:
+        doc.viewed_at = datetime.utcnow()
+        db.add(doc)
+        db.commit()
+    return {"ticket": _sign_ticket(doc, int(time.time()))}
+
+@app.post("/api/academy/documents/{doc_id}/sign")
+async def sign_document(doc_id: int, body: dict, request: Request,
+                        customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    user = _academy_user(customer_id, db)
+    doc = _own_open_document(doc_id, user, db)
+    age = _ticket_age(body.get("ticket"), doc)
+    if age is None or not SIGN_MIN_SECONDS <= age <= SIGN_MAX_SECONDS:
+        raise HTTPException(status_code=400, detail="De identiteitscontrole is verlopen. Begin opnieuw.")
+    # Alleen de uitkomst van de controle; foto's van ID en gezicht verlaten het apparaat nooit.
+    v = body.get("verification") or {}
+    try:
+        distance, flash, frames = float(v["distance"]), float(v["flashScore"]), int(v["frames"])
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Doe eerst de identiteitscontrole")
+    if not (0 <= distance <= FACE_MATCH_MAX_DISTANCE and 0.75 <= flash <= 1 and frames >= 3):
+        raise HTTPException(status_code=400, detail="De identiteitscontrole is niet geslaagd")
     name = (body.get("name") or "").strip()[:120]
     signature = body.get("signature") or ""
-    if len(name) < 3 or body.get("agree") is not True:
+    if len(name.split()) < 2 or body.get("agree") is not True:
         raise HTTPException(status_code=400, detail="Vul je volledige naam in en bevestig dat je akkoord bent")
     if not signature.startswith("data:image/png;base64,") or not 500 < len(signature) < 300_000:
         raise HTTPException(status_code=400, detail="Zet je handtekening in het vak")
@@ -4606,6 +4701,8 @@ async def sign_document(doc_id: int, body: dict, request: Request,
     doc.signed_at, doc.signed_name, doc.signed_email = datetime.utcnow(), name, user.email
     doc.signature_png, doc.signed_ip = signature, _client_ip(request)
     doc.signed_agent = (request.headers.get("user-agent") or "")[:300]
+    doc.verification = json.dumps({"method": "id-document+face", "distance": round(distance, 4), "flashScore": flash, "frames": frames})
+    doc.seal = _seal(doc)
     db.add(user)
     db.add(doc)
     db.commit()
@@ -4613,6 +4710,11 @@ async def sign_document(doc_id: int, body: dict, request: Request,
             + _mail_p(f"<b>{html_lib.escape(name)}</b> heeft <b>{html_lib.escape(doc.title)}</b> ondertekend.")
             + _email_button(_academy_link(), "Bekijken →"))
     await _resend(sorted(HR_EMAILS), f"Ondertekend: {doc.title}", _email_html(note))
+    copy = (_mail_title("Ondertekend, dank je wel")
+            + _mail_p(f"Je hebt <b>{html_lib.escape(doc.title)}</b> ondertekend. Het getekende document blijft voor je beschikbaar onder <b>Mijn dossier</b>; je kunt het daar downloaden en bewaren.")
+            + _mail_p("Heb je dit niet zelf gedaan? Meld het direct bij je leidinggevende.")
+            + _email_button(_academy_link(), "Naar mijn dossier →"))
+    await _resend(user.email, f"Getekend: {doc.title}", _email_html(copy))
     return _doc_dict(doc)
 
 @app.get("/api/academy/documents/{doc_id}/proof")
@@ -4621,7 +4723,9 @@ def document_proof(doc_id: int, customer_id: int = Depends(verify_token), db: Se
     if not doc.signed_at:
         raise HTTPException(status_code=400, detail="Nog niet ondertekend")
     return {**_doc_dict(doc), "signed_email": doc.signed_email, "signature": doc.signature_png,
-            "signed_ip": doc.signed_ip, "signed_agent": doc.signed_agent}
+            "signed_ip": doc.signed_ip, "signed_agent": doc.signed_agent,
+            "similarity": round((1 - json.loads(doc.verification)["distance"]) * 100) if doc.verification else None,
+            "seal": doc.seal, "seal_ok": hmac.compare_digest(doc.seal, _seal(doc)) if doc.seal else None}
 
 @app.delete("/api/academy/documents/{doc_id}")
 def delete_document(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):

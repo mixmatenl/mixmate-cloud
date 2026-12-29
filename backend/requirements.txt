@@ -11,3 +11,4 @@ boto3
 cloudscraper>=1.2.71
 anthropic>=0.30.0
 segno>=1.6.0
+fpdf2>=2.8

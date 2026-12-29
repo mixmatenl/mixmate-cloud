@@ -1,5 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
+import SignFlow from './SignFlow.jsx'
+import ContractForm from './ContractForm.jsx'
 
 const when = v => v ? new Date(v.endsWith('Z') ? v : v + 'Z').toLocaleString('nl-NL', { dateStyle: 'long', timeStyle: 'short' }) : ''
 
@@ -23,71 +25,6 @@ function useViewer(onError, onOpened) {
   return [open, view]
 }
 
-function SignaturePad({ onChange }) {
-  const ref = useRef(null)
-  const drawing = useRef(false)
-  const length = useRef(0)
-  const last = useRef(null)
-  const point = e => {
-    const r = ref.current.getBoundingClientRect()
-    return [(e.clientX - r.left) * ref.current.width / r.width, (e.clientY - r.top) * ref.current.height / r.height]
-  }
-  const move = e => {
-    if (!drawing.current) return
-    const c = ref.current.getContext('2d'), p = point(e)
-    c.lineWidth = 2.5; c.lineCap = 'round'; c.strokeStyle = '#1d1d1f'
-    c.beginPath(); c.moveTo(...last.current); c.lineTo(...p); c.stroke()
-    length.current += Math.hypot(p[0] - last.current[0], p[1] - last.current[1])
-    last.current = p
-  }
-  const end = () => {
-    drawing.current = false
-    onChange(length.current > 80 ? ref.current.toDataURL('image/png') : '')   // een stipje is geen handtekening
-  }
-  return (
-    <div>
-      <canvas ref={ref} width={600} height={180} aria-label="Handtekeningvak"
-        style={{ width: '100%', border: '1px dashed #c7c7cc', borderRadius: 12, touchAction: 'none', background: '#fff', cursor: 'crosshair' }}
-        onPointerDown={e => { drawing.current = true; last.current = point(e); e.currentTarget.setPointerCapture(e.pointerId) }}
-        onPointerMove={move} onPointerUp={end} onPointerCancel={end} />
-      <button type="button" className="ac-btn ghost" onClick={() => { ref.current.getContext('2d').clearRect(0, 0, 600, 180); length.current = 0; onChange('') }}>Wissen</button>
-    </div>
-  )
-}
-
-function SignForm({ doc, onSigned }) {
-  const [name, setName] = useState('')
-  const [agree, setAgree] = useState(false)
-  const [signature, setSignature] = useState('')
-  const [code, setCode] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState(null)
-  const ready = name.trim().length >= 3 && agree && signature && code.length === 6
-
-  async function submit(e) {
-    e.preventDefault(); setBusy(true); setError(null)
-    try { await api.signDocument(doc.id, { name, agree, signature, code }); onSigned() }
-    catch (err) { setError(err.message); setCode('') } finally { setBusy(false) }
-  }
-
-  return (
-    <form className="ac-box" onSubmit={submit}>
-      <div className="ac-kicker">Ondertekenen</div>
-      <input className="ac-input" placeholder="Je volledige naam" value={name} onChange={e => setName(e.target.value)} autoComplete="name" />
-      <label style={{ display: 'flex', gap: 10, alignItems: 'flex-start' }}>
-        <input type="checkbox" checked={agree} onChange={e => setAgree(e.target.checked)} />
-        <span>Ik heb “{doc.title}” helemaal gelezen en ga ermee akkoord.</span>
-      </label>
-      <span className="ac-muted">Zet hieronder je handtekening met je vinger of muis.</span>
-      <SignaturePad onChange={setSignature} />
-      <input className="ac-input" inputMode="numeric" autoComplete="one-time-code" placeholder="Code uit je authenticator-app" value={code}
-        onChange={e => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))} />
-      {error && <div className="ac-feedback bad">{error}</div>}
-      <button type="submit" className="ac-btn" disabled={!ready || busy}>{busy ? 'Bezig…' : 'Definitief ondertekenen'}</button>
-    </form>
-  )
-}
-
 function Proof({ data, onClose }) {
   return (
     <div className="ac-card ac-enter">
@@ -97,6 +34,8 @@ function Proof({ data, onClose }) {
         <li>Ondertekend door: {data.signed_name} ({data.signed_email})</li>
         <li>Moment: {when(data.signed_at)}</li>
         <li>Bevestigd met een code uit de authenticator-app</li>
+        {data.similarity != null && <li>Identiteitscontrole: identiteitsbewijs en gezicht komen overeen ({data.similarity}%)</li>}
+        {data.seal && <li style={{ wordBreak: 'break-all' }}>Zegel: {data.seal} {data.seal_ok ? '(klopt)' : '(KLOPT NIET: gewijzigd na het tekenen)'}</li>}
         <li>IP-adres: {data.signed_ip}</li>
         <li style={{ wordBreak: 'break-all' }}>Apparaat: {data.signed_agent}</li>
         <li style={{ wordBreak: 'break-all' }}>Vingerafdruk van het bestand (SHA-256): {data.sha256}</li>
@@ -140,9 +79,10 @@ export default function Dossier({ personId, personName }) {
   return (
     <div>
       {msg && <div className={`ac-feedback ${msg.ok ? 'good' : 'bad'}`} style={{ marginBottom: 12 }}>{msg.text}</div>}
+      {personId && <ContractForm personId={personId} personName={personName} onSent={d => { setMsg({ ok: true, text: d.mailed ? 'Contract verstuurd.' : 'Contract klaargezet, maar de mail is niet verstuurd.' }); load() }} />}
       {personId && (
         <form className="ac-box" onSubmit={upload}>
-          <b>Document toevoegen voor {personName}</b>
+          <b>Of zelf een PDF toevoegen voor {personName}</b>
           <input className="ac-input" placeholder="Titel, bijvoorbeeld Arbeidsovereenkomst" value={title} onChange={e => setTitle(e.target.value)} />
           <input type="file" accept="application/pdf" required onChange={e => setFile(e.target.files[0] || null)} />
           <label><input type="checkbox" checked={needs} onChange={e => setNeeds(e.target.checked)} /> Medewerker moet ondertekenen</label>
@@ -165,13 +105,13 @@ export default function Dossier({ personId, personName }) {
             <button type="button" className="ac-btn ghost" onClick={() => openFile(d.id)}>Document openen</button>
             {d.signed_at && <button type="button" className="ac-btn ghost" onClick={() => api.documentProof(d.id).then(setProof).catch(e => fail(e.message))}>Bewijs van ondertekening</button>}
             {!personId && d.needs_signature && !d.signed_at && (
-              <button type="button" className="ac-btn" disabled={!d.viewed_at} onClick={() => setSigning(d.id)}>{d.viewed_at ? 'Ondertekenen' : 'Lees eerst het document'}</button>
+              <button type="button" className="ac-btn" disabled={!d.viewed_at && !d.sections} onClick={() => setSigning(d.id)}>{d.viewed_at || d.sections ? 'Lezen en ondertekenen' : 'Lees eerst het document'}</button>
             )}
             {personId && !d.signed_at && (
               <button type="button" className="ac-btn ghost" onClick={() => { if (window.confirm(`“${d.title}” verwijderen?`)) api.deleteDocument(d.id).then(load).catch(e => fail(e.message)) }}>Verwijderen</button>
             )}
           </div>
-          {signing === d.id && !d.signed_at && <SignForm doc={d} onSigned={() => { setSigning(null); setMsg({ ok: true, text: 'Ondertekend. Je vindt het bewijs bij het document.' }); load() }} />}
+          {signing === d.id && !d.signed_at && <SignFlow doc={d} onSigned={() => { setSigning(null); setMsg({ ok: true, text: 'Ondertekend. Je vindt het bewijs bij het document.' }); load() }} />}
         </div>
       ))}
       {viewer}

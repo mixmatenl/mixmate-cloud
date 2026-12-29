@@ -156,6 +156,14 @@ export const api = {
   myDocuments:    ()                               => req('GET',  '/api/academy/documents'),
   teamDocuments:  (personId)                       => req('GET',  `/api/academy/team/${personId}/documents`),
   signDocument:   (id, data)                       => req('POST', `/api/academy/documents/${id}/sign`, data),
+  startSigning:   (id)                             => req('POST', `/api/academy/documents/${id}/start`, {}),
+  previewContract: async (personId, data) => {
+    const res = await fetch(`${BASE}/api/academy/team/${personId}/contract`, { method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${localStorage.getItem('mm_token')}` }, body: JSON.stringify({ ...data, preview: true }) })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || 'Voorbeeld maken is niet gelukt')
+    return res.blob()
+  },
+  sendContract:   (personId, data)                 => req('POST', `/api/academy/team/${personId}/contract`, data),
   documentProof:  (id)                             => req('GET',  `/api/academy/documents/${id}/proof`),
   deleteDocument: (id)                             => req('DELETE', `/api/academy/documents/${id}`),
   documentFile:   async (id) => {
