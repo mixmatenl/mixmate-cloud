@@ -15,6 +15,7 @@ import csv
 import io
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 import base64
+import html as html_lib
 import re
 import time
 from datetime import datetime, timedelta, date
@@ -72,6 +73,8 @@ class Customer(SQLModel, table=True):
     twofa_last_step: int = Field(default=0)           # laatst gebruikte 30s-stap: een code werkt maar één keer
     twofa_code_hash: Optional[str] = None             # mailcode (method=email)
     twofa_code_expires: Optional[datetime] = None
+    academy_welcomed_at: Optional[datetime] = None   # welkomst- en cursusmail verstuurd
+    employee_status: str = Field(default="")   # "" = volgens e-maildomein, "active" = toegevoegd, "removed" = geen toegang
     machines: list["Machine"] = Relationship(back_populates="customer")
 
 class Machine(SQLModel, table=True):
@@ -550,6 +553,8 @@ def create_tables():
         "ALTER TABLE customer ADD COLUMN twofa_last_step BIGINT NOT NULL DEFAULT 0",
         "ALTER TABLE customer ADD COLUMN twofa_code_hash VARCHAR",
         "ALTER TABLE customer ADD COLUMN twofa_code_expires TIMESTAMP",
+        "ALTER TABLE customer ADD COLUMN academy_welcomed_at TIMESTAMP",
+        "ALTER TABLE customer ADD COLUMN employee_status VARCHAR NOT NULL DEFAULT ''",
     ):
         try:
             with engine.connect() as conn:
@@ -1172,6 +1177,8 @@ async def verify_email(body: dict, db: Session = Depends(get_session)):
     customer.verify_expires = None
     db.add(customer)
     db.commit()
+    if _is_staff(customer) and not customer.academy_welcomed_at:
+        await _send_academy_mails(customer, db)     # nieuwe medewerker: welkom + cursus klaar
     return await _auth_gate(customer, db)
 
 @app.post("/api/auth/resend-verification")
@@ -4166,7 +4173,23 @@ ACADEMY_EMAILS = {e.strip().lower() for e in os.getenv("ACADEMY_EMAILS", "").spl
 
 def _is_staff(c: Customer) -> bool:
     email = (c.email or "").lower()
-    return bool(c.email_verified) and (email.endswith("@mixmate.nl") or email in ACADEMY_EMAILS)
+    return bool(c.email_verified) and c.employee_status != "removed" and (
+        c.employee_status == "active" or email.endswith("@mixmate.nl") or email in ACADEMY_EMAILS)
+
+# Eigen adres van de Academy (bijv. https://academy.mixmate.nl). Leeg = de Academy staat in het portaal.
+ACADEMY_URL = os.getenv("ACADEMY_URL", "").rstrip("/")
+
+def _academy_link() -> str:
+    return ACADEMY_URL or f"{PORTAL_URL}/academy"
+
+def _password_fingerprint(c: Customer) -> str:
+    return hashlib.sha256(c.password_hash.encode()).hexdigest()[:16]
+
+def _invite_link(c: Customer) -> str:
+    # Geen "sub" in het token, dus niet bruikbaar als sessie. Vervalt zodra het wachtwoord is gekozen.
+    token = jwt.encode({"inv": c.id, "ph": _password_fingerprint(c), "exp": datetime.utcnow() + timedelta(days=7)},
+                       JWT_SECRET, algorithm="HS256")
+    return f"{_academy_link()}?invite={token}"
 
 def _academy_user(customer_id: int, db: Session) -> Customer:
     c = db.get(Customer, customer_id)
@@ -4210,15 +4233,117 @@ def _academy_pilot_lesson(db: Session) -> list:
             points.append(offer.extra_info)
     return [{"title": "De huidige aanbieding", "points": list(dict.fromkeys(points))}]
 
+def _academy_public(m: dict, db: Session) -> dict:
+    """Module zoals de browser hem krijgt: oefenvragen mét antwoord, eindtoets zonder."""
+    lessons = m.get("lessons", []) + (_academy_pilot_lesson(db) if m["id"] == "pilot" else [])
+    parts = m.get("parts") or [
+        {"title": l["title"], "blocks": [{"t": "list", "items": l["points"]}], "questions": []} for l in lessons]
+    return {
+        **{k: m[k] for k in ("id", "title", "minutes", "summary", "practical")},
+        "intro": m.get("intro") or {"text": m["summary"], "goals": [p["title"] for p in parts]},
+        "parts": parts,
+        "recap": m.get("recap") or [],
+        "questions": [{"q": q["q"], "options": q["options"]} for q in m["questions"]],
+    }
+
+async def _send_academy_mails(customer: Customer, db: Session) -> bool:
+    name = html_lib.escape((customer.name or "").split(" ")[0] or "collega")
+    h2 = "<h2 style='margin:0 0 10px;font-size:22px;font-weight:700;color:#1d1d1f;'>"
+    p = "<p style='margin:0 0 20px;font-size:14px;color:#6e6e73;line-height:1.6;'>"
+    if customer.email_verified:
+        action = _email_button(_academy_link(), "Naar de Academy →")
+    else:
+        action = (f"{p}Kies eerst je wachtwoord. Deze link is 7 dagen geldig.</p>"
+                  + _email_button(_invite_link(customer), "Kies je wachtwoord →"))
+    welcome = (f"{h2}Welkom bij Team MIXMATE!</h2>{p}Hallo {name}, wat leuk dat je erbij bent. "
+               "Je onboardingsprogramma staat in de MIXMATE Academy.</p>" + action)
+    course = (f"{h2}Er staat een academycursus voor je klaar</h2>{p}Hallo {name}, je onboarding begint met spoelen en hygiëne "
+              "en de cocktailmachines. Je kunt tussendoor stoppen en later verdergaan.</p>"
+              + _email_button(_academy_link(), "Start je cursus →"))
+    ok1 = await _resend(customer.email, "Welkom bij Team MIXMATE!", _email_html(welcome))
+    ok2 = await _resend(customer.email, "Er staat een academycursus voor je klaar", _email_html(course))
+    if ok1 and ok2:
+        customer.academy_welcomed_at = datetime.utcnow()
+        db.add(customer)
+        db.commit()
+    return ok1 and ok2
+
 @app.get("/api/academy")
 def academy_overview(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
     c = _academy_user(customer_id, db)
-    modules = [{
-        **{k: m[k] for k in ("id", "title", "minutes", "summary", "practical")},
-        "lessons": m["lessons"] + (_academy_pilot_lesson(db) if m["id"] == "pilot" else []),
-        "questions": [{"q": q["q"], "options": q["options"]} for q in m["questions"]],
-    } for m in ACADEMY_MODULES]
-    return {"me": c.id, "modules": modules, "progress": _academy_progress(c.id, db), "is_manager": c.email.lower() in ADMIN_EMAILS}
+    return {"me": c.id, "modules": [_academy_public(m, db) for m in ACADEMY_MODULES],
+            "progress": _academy_progress(c.id, db), "is_manager": c.email.lower() in ADMIN_EMAILS}
+
+@app.get("/api/academy/access")
+def academy_access(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    c = db.get(Customer, customer_id)
+    return {"staff": bool(c and _is_staff(c)), "url": ACADEMY_URL}
+
+async def _mail_employee(person: Customer, db: Session) -> None:
+    if _rate_limited(f"academy-mail:{person.id}", 3):
+        raise HTTPException(status_code=429, detail="Deze persoon is net al gemaild, probeer het later opnieuw")
+    if not await _send_academy_mails(person, db):
+        raise HTTPException(status_code=502, detail="Toegevoegd, maar de mail versturen is niet gelukt. Probeer 'Opnieuw mailen'.")
+
+@app.post("/api/academy/employees")
+async def academy_add_employee(body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    """Medewerker toevoegen en uitnodigen; bestaat er nog geen account, dan wordt dat aangemaakt."""
+    _academy_manager(customer_id, db)
+    email = (body.get("email") or "").strip().lower()
+    name  = (body.get("name") or "").strip()[:80]
+    if not name or not re.fullmatch(r"[^@\s,;<>]+@[^@\s,;<>]+\.[a-z]{2,}", email):
+        raise HTTPException(status_code=400, detail="Vul een naam en een geldig e-mailadres in")
+    person = db.exec(select(Customer).where(Customer.email == email)).first()
+    if not person:
+        person = Customer(email=email, name=name, password_hash=hash_password(secrets.token_urlsafe(24)), email_verified=False)
+    person.employee_status = "active"
+    db.add(person)
+    db.commit()
+    db.refresh(person)
+    await _mail_employee(person, db)
+    return {"ok": True}
+
+@app.delete("/api/academy/employees/{person_id}")
+def academy_remove_employee(person_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    """Trekt alleen de toegang tot de Academy in; het account zelf blijft bestaan."""
+    manager = _academy_manager(customer_id, db)
+    person = db.get(Customer, person_id)
+    if not person:
+        raise HTTPException(status_code=404, detail="Medewerker niet gevonden")
+    if person.id == manager.id or person.email.lower() in ADMIN_EMAILS:
+        raise HTTPException(status_code=400, detail="Een beheerder kun je niet verwijderen")
+    person.employee_status = "removed"
+    db.add(person)
+    db.commit()
+    return {"ok": True}
+
+@app.post("/api/academy/invite")
+async def academy_invite(body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    _academy_manager(customer_id, db)
+    person = db.get(Customer, body.get("customer_id") or 0)
+    if not person or not (_is_staff(person) or person.employee_status == "active"):
+        raise HTTPException(status_code=404, detail="Medewerker niet gevonden")
+    await _mail_employee(person, db)
+    return {"ok": True}
+
+@app.post("/api/auth/accept-invite")
+async def accept_invite(body: dict, db: Session = Depends(get_session)):
+    expired = HTTPException(status_code=400, detail="Deze uitnodiging is verlopen of al gebruikt. Vraag een nieuwe aan of kies 'Wachtwoord vergeten'.")
+    try:
+        data = jwt.decode(body.get("token") or "", JWT_SECRET, algorithms=["HS256"])
+        person = db.get(Customer, data["inv"])
+    except Exception:
+        raise expired
+    if not person or data.get("ph") != _password_fingerprint(person) or person.employee_status != "active":
+        raise expired
+    password = body.get("password") or ""
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Wachtwoord moet minimaal 8 tekens zijn")
+    person.password_hash = hash_password(password)
+    person.email_verified = True      # de link kwam per mail aan
+    db.add(person)
+    db.commit()
+    return await _auth_gate(person, db)
 
 @app.post("/api/academy/{module_id}/quiz")
 def academy_quiz(module_id: str, body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
@@ -4248,8 +4373,8 @@ def academy_quiz(module_id: str, body: dict, customer_id: int = Depends(verify_t
 @app.get("/api/academy/team")
 def academy_team(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
     _academy_manager(customer_id, db)
-    people = [c for c in db.exec(select(Customer).order_by(Customer.name)).all() if _is_staff(c)]
-    return [{"id": c.id, "name": c.name, "email": c.email, "progress": _academy_progress(c.id, db)} for c in people]
+    people = [c for c in db.exec(select(Customer).order_by(Customer.name)).all() if _is_staff(c) or c.employee_status == "active"]
+    return [{"id": c.id, "name": c.name, "email": c.email, "welcomed_at": c.academy_welcomed_at, "invited": not c.email_verified, "progress": _academy_progress(c.id, db)} for c in people]
 
 @app.post("/api/academy/signoff")
 def academy_signoff(body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):

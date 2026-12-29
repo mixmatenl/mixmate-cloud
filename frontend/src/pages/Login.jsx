@@ -16,9 +16,18 @@ export default function Login({ onLogin }) {
   const [setupToken, setSetupToken] = useState('')
   const [enroll,     setEnroll]     = useState(null) // { qr, manual_key, enroll_token }
 
+  const [invite, setInvite] = useState('')
+  const academyHost = window.location.hostname.startsWith('academy.')
+
   // Afhandelen van reset-link vanuit e-mail: ?mode=reset&email=...&code=...
   useEffect(() => {
     const p = new URLSearchParams(window.location.search)
+    if (p.get('invite')) {
+      setInvite(p.get('invite'))
+      setMode('invite')
+      window.history.replaceState({}, '', window.location.pathname)
+      return
+    }
     if (p.get('mode') === 'reset') {
       setEmail(p.get('email') || '')
       setCode(p.get('code') || '')
@@ -93,6 +102,9 @@ export default function Login({ onLogin }) {
       } else if (mode === 'verify') {
         handleAuth(await api.resetPassword(email, code, password))
 
+      } else if (mode === 'invite') {
+        handleAuth(await api.acceptInvite(invite, password))
+
       } else if (mode === 'twofa') {
         handleAuth(await api.twofaVerify(challenge, code))
 
@@ -116,11 +128,11 @@ export default function Login({ onLogin }) {
       <div className="w-full max-w-sm">
         <div className="mb-8 text-center">
           <div className="text-2xl font-bold tracking-tight text-[#111]">MIXMATE</div>
-          <div className="text-sm text-gray-500 mt-1">MIXMATE</div>
+          <div className="text-sm text-gray-500 mt-1">{academyHost || mode === 'invite' ? 'Academy' : 'MIXMATE'}</div>
         </div>
 
         {/* Tab schakelaar — alleen bij login/register */}
-        {(mode === 'login' || mode === 'register') && (
+        {(mode === 'login' || mode === 'register') && !academyHost && (
           <div className="flex bg-gray-200 rounded-xl p-1 mb-4">
             <button onClick={() => switchMode('login')}
               className={`flex-1 py-2 text-sm font-medium rounded-lg transition-colors ${
@@ -180,6 +192,12 @@ export default function Login({ onLogin }) {
               <div className="text-xs text-gray-500 mt-1">Voer de 6-cijferige code uit je e-mail in.</div>
             </div>
           )}
+          {mode === 'invite' && (
+            <div className="text-center pb-1">
+              <div className="text-base font-semibold text-[#111]">Welkom bij Team MIXMATE!</div>
+              <div className="text-xs text-gray-500 mt-1">Kies een wachtwoord om je onboarding te starten.</div>
+            </div>
+          )}
           {mode === 'twofa' && (
             <div className="text-center pb-1">
               <div className="text-base font-semibold text-[#111]">Tweestapsverificatie</div>
@@ -228,7 +246,7 @@ export default function Login({ onLogin }) {
             </div>
           )}
 
-          {!mode.startsWith('twofa') && <div>
+          {!mode.startsWith('twofa') && mode !== 'invite' && <div>
             <label className="block text-xs font-medium text-gray-600 mb-1">E-mailadres</label>
             <input type="email" value={email} onChange={e => setEmail(e.target.value)} required
               autoComplete="email"
@@ -252,7 +270,7 @@ export default function Login({ onLogin }) {
           {mode !== 'forgot' && mode !== 'verifyemail' && !mode.startsWith('twofa') && (
             <div>
               <label className="block text-xs font-medium text-gray-600 mb-1">
-                {mode === 'verify' ? 'Nieuw wachtwoord' : 'Wachtwoord'}
+                {mode === 'verify' || mode === 'invite' ? 'Nieuw wachtwoord' : 'Wachtwoord'}
               </label>
               <input type="password" value={password} onChange={e => setPassword(e.target.value)} required
                 autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
@@ -273,6 +291,7 @@ export default function Login({ onLogin }) {
               forgot:   'Herstelcode versturen',
               verify:   'Wachtwoord opslaan',
               verifyemail: 'Account activeren',
+              invite:   'Wachtwoord opslaan',
               twofa:    'Doorgaan',
               twofaapp: 'Koppelen en inloggen',
             }[mode]}

@@ -9,7 +9,7 @@ import Rapporten from './pages/Rapporten.jsx'
 import Meldingen from './pages/Meldingen.jsx'
 import Garantie from './pages/Garantie.jsx'
 import Facturen from './pages/Facturen.jsx'
-import Academy from './pages/Academy.jsx'
+import Academy, { PortalAcademy } from './pages/Academy.jsx'
 import Financien from './pages/Financien.jsx'
 import Admin from './pages/Admin.jsx'
 import Webshop from './pages/Webshop.jsx'
@@ -344,7 +344,7 @@ export default function App() {
         <Route path="/support" element={<Support user={user} />} />
         <Route path="/garantie" element={<Garantie />} />
         <Route path="/facturen" element={<Facturen />} />
-        <Route path="/academy" element={<Academy />} />
+        <Route path="/academy" element={<PortalAcademy />} />
         <Route path="/financien" element={<Financien />} />
         <Route path="/account" element={<Account user={user} onLogout={onLogout} />} />
         <Route path="/admin"        element={<Admin />} />

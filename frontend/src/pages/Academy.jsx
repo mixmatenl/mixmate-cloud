@@ -1,140 +1,234 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
+import Block, { INTERACTIVE } from '../academy/Blocks.jsx'
+import '../academy/academy.css'
 
-const card = { background: '#fff', borderRadius: 16, padding: 20, boxShadow: '0 1px 3px rgba(0,0,0,.05)', marginBottom: 16 }
-const btn = (primary) => ({ border: primary ? 'none' : '1px solid #e5e5ea', background: primary ? '#1d1d1f' : '#fff', color: primary ? '#fff' : '#1d1d1f', borderRadius: 10, padding: '10px 16px', fontSize: 14, fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit' })
-const muted = { fontSize: 13, color: '#6e6e73' }
+// Het onboardingsprogramma, in de volgorde waarin een nieuwe medewerker het doorloopt
+const PHASES = [
+  ['Fase 1 · Veilig aan de slag', ['welkom', 'schoonmaken', 'mate1']],
+  ['Fase 2 · Alle machines', ['mate1-co2', 'mate1-pro', 'mate2', 'mate2-pro']],
+  ['Fase 3 · Verkopen', ['verkoopmethodes', 'sales', 'bijverkoop', 'pilot', 'cijfers']],
+]
+const isDone = (m, pr) => pr.passed && (!m.practical || !!pr.signed_by)
 
-function Badge({ ok, children }) {
-  return <span style={{ fontSize: 12, fontWeight: 600, borderRadius: 20, padding: '3px 10px', whiteSpace: 'nowrap', background: ok ? '#e3f6e8' : '#f2f2f7', color: ok ? '#1e7a34' : '#6e6e73' }}>{children}</span>
+/** Alleen cursussen met een toets tellen mee; cursussen in opbouw nog niet. */
+function onboarding(modules, progress) {
+  const list = PHASES.flatMap(([, ids]) => ids).map(id => modules.find(m => m.id === id)).filter(m => m?.questions.length)
+  const done = list.filter(m => isDone(m, progress[m.id])).length
+  return { done, total: list.length, pct: list.length ? Math.round(done / list.length * 100) : 0, next: list.find(m => !isDone(m, progress[m.id])) }
 }
 
-function Module({ module: m, progress, onBack, onDone }) {
-  const [step, setStep] = useState(0)          // 0..lessen-1 = les, daarna de quiz
+const COVER = ['#25645c,#37c2a8', '#1d3f72,#4a90e2', '#3b2667,#8e5bd0', '#7a3d00,#f2a93b', '#6d1f2f,#e2637a', '#1d1d1f,#5a5a66']
+
+/** introductie → (onderdeel → vragen) × n → samenvatting → eindtoets */
+function screensFor(m) {
+  const s = [{ kind: 'intro', label: 'Introductie' }]
+  m.parts.forEach((p, i) => {
+    s.push({ kind: 'part', i, label: `Onderdeel ${i + 1}: ${p.title}` })
+    if (p.questions.length) s.push({ kind: 'check', i, label: `Vragen onderdeel ${i + 1}` })
+  })
+  if (m.recap.length) s.push({ kind: 'recap', label: 'Samenvatting' })
+  if (m.questions.length) s.push({ kind: 'quiz', label: 'Eindtoets' })
+  return s
+}
+
+const storage = {
+  get(k) { try { return Number(localStorage.getItem(k)) || 0 } catch { return 0 } },
+  set(k, v) { try { localStorage.setItem(k, v) } catch { /* privémodus */ } },
+}
+
+function Question({ n, q, value, onPick, feedback }) {
+  return (
+    <div className="ac-box">
+      <b>{n}. {q.q}</b>
+      {q.options.map((o, j) => (
+        <button key={o} type="button" className={`ac-option ${value === j ? (feedback ? (feedback.correct ? 'good' : 'bad') : 'good') : ''}`}
+          aria-pressed={value === j} onClick={() => onPick(j)}>{o}</button>
+      ))}
+      {feedback && <div className={`ac-feedback ac-enter ${feedback.correct ? 'good' : 'bad'}`}>{feedback.correct ? 'Goed. ' : 'Niet goed. '}{feedback.explain}</div>}
+    </div>
+  )
+}
+
+function Course({ module: m, onBack, onDone }) {
+  const screens = screensFor(m)
+  const key = `academy_pos_${m.id}`
+  const [step, setStep] = useState(() => Math.min(storage.get(key), screens.length - 1))
+  const [done, setDone] = useState({})       // afgeronde oefeningen "deel-blok"
+  const [picked, setPicked] = useState({})   // oefenvragen "deel-vraag"
   const [answers, setAnswers] = useState({})
   const [result, setResult] = useState(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
-  const hasQuiz = m.questions.length > 0
-  const quiz = hasQuiz && step >= m.lessons.length
-  const complete = m.questions.every((_, i) => answers[i] !== undefined)
+  const s = screens[step]
+  const part = s.i !== undefined ? m.parts[s.i] : null
 
-  useEffect(() => { window.scrollTo(0, 0) }, [step])
+  useEffect(() => { storage.set(key, step); window.scrollTo(0, 0) }, [step])
+
+  // "Verder" kan pas als de oefeningen gedaan en de vragen goed beantwoord zijn
+  const open = s.kind === 'part' ? part.blocks.filter((b, j) => INTERACTIVE.includes(b.t) && !done[`${s.i}-${j}`]).length
+    : s.kind === 'check' ? part.questions.filter((q, j) => picked[`${s.i}-${j}`] !== q.answer).length : 0
+  const complete = m.questions.every((_, i) => answers[i] !== undefined)
 
   async function submit() {
     setBusy(true); setError(null)
-    try {
-      setResult(await api.academyQuiz(m.id, m.questions.map((_, i) => answers[i])))
-      onDone()
-    } catch (e) { setError(e.message) } finally { setBusy(false) }
+    try { setResult(await api.academyQuiz(m.id, m.questions.map((_, i) => answers[i]))); storage.set(key, 0); onDone() }
+    catch (e) { setError(e.message) } finally { setBusy(false) }
   }
 
   return (
     <div>
-      <button style={{ ...btn(false), marginBottom: 16 }} onClick={onBack}>← Alle modules</button>
-      <h1 style={{ fontSize: 24, fontWeight: 700, margin: '0 0 4px' }}>{m.title}</h1>
-      <div style={{ ...muted, marginBottom: 12 }}>{quiz ? 'Quiz' : `Les ${step + 1} van ${m.lessons.length}`}</div>
-      <div style={{ height: 6, background: '#e5e5ea', borderRadius: 3, marginBottom: 20 }}>
-        <div style={{ height: '100%', borderRadius: 3, background: '#1d1d1f', width: `${((step + 1) / (m.lessons.length + (hasQuiz ? 1 : 0))) * 100}%` }} />
+      <div className="ac-nav" style={{ marginBottom: 16 }}>
+        <button type="button" className="ac-btn ghost" onClick={onBack}>← Alle cursussen</button>
+        <span className="ac-muted">{m.title} · {step + 1} van {screens.length}</span>
+      </div>
+      <div className="ac-progress">{screens.map((x, i) => <i key={x.label} className={i <= step ? 'on' : ''} />)}</div>
+
+      <div key={step} className="ac-card ac-enter">
+        <div className="ac-kicker">{s.label}</div>
+        {s.kind === 'intro' && (
+          <>
+            <h2>{m.title}</h2>
+            <p className="ac-text">{m.intro.text}</p>
+            <h3 className="ac-h3">Wat ga je leren</h3>
+            <ul className="ac-list">{m.intro.goals.map(g => <li key={g}>{g}</li>)}</ul>
+            <p className="ac-muted">Ongeveer {m.minutes} minuten · je kunt stoppen en later verdergaan.</p>
+          </>
+        )}
+        {s.kind === 'part' && (
+          <>
+            <h2>{part.title}</h2>
+            {part.blocks.map((b, j) => <Block key={`${s.i}-${j}`} b={b} onDone={() => setDone(d => ({ ...d, [`${s.i}-${j}`]: true }))} />)}
+          </>
+        )}
+        {s.kind === 'check' && (
+          <>
+            <h2>Even controleren: {part.title}</h2>
+            {part.questions.map((q, j) => {
+              const v = picked[`${s.i}-${j}`]
+              return <Question key={q.q} n={j + 1} q={q} value={v} onPick={x => setPicked(p => ({ ...p, [`${s.i}-${j}`]: x }))}
+                feedback={v === undefined ? null : { correct: v === q.answer, explain: v === q.answer ? q.explain : 'Probeer het nog eens.' }} />
+            })}
+          </>
+        )}
+        {s.kind === 'recap' && (
+          <>
+            <h2>Samenvatting</h2>
+            <ul className="ac-list">{m.recap.map(x => <li key={x}>{x}</li>)}</ul>
+          </>
+        )}
+        {s.kind === 'quiz' && (
+          <>
+            <h2>Vragen over alle onderdelen</h2>
+            {m.questions.map((q, i) => <Question key={q.q} n={i + 1} q={q} value={answers[i]} feedback={result?.feedback[i]}
+              onPick={x => !result && setAnswers(a => ({ ...a, [i]: x }))} />)}
+            {result && (
+              <div className="ac-box ac-enter" style={{ textAlign: 'center' }}>
+                <div className="ac-big">{result.score} van {result.total} goed</div>
+                <span>{result.passed ? (m.practical ? 'Geslaagd! Laat nu de praktijk aftekenen.' : 'Geslaagd!') : 'Nog niet gehaald. Kijk de onderdelen terug en probeer het opnieuw.'}</span>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
-      {!quiz && (
-        <div style={card}>
-          <h2 style={{ fontSize: 18, fontWeight: 700, margin: '0 0 12px' }}>{m.lessons[step].title}</h2>
-          <ul style={{ margin: 0, paddingLeft: 20, lineHeight: 1.6 }}>
-            {m.lessons[step].points.map(p => (
-              <li key={p} style={{ listStyle: 'disc', marginBottom: 8, color: p.startsWith('NOG IN TE VULLEN') ? '#b26a00' : '#1d1d1f' }}>{p}</li>
-            ))}
-          </ul>
-        </div>
-      )}
-
-      {quiz && m.questions.map((q, i) => (
-        <fieldset key={q.q} style={{ ...card, border: 'none', margin: '0 0 16px' }}>
-          <legend style={{ float: 'left', width: '100%', fontWeight: 600, marginBottom: 10 }}>{i + 1}. {q.q}</legend>
-          <div style={{ clear: 'both' }}>
-            {q.options.map((o, j) => (
-              <label key={o} style={{ display: 'flex', gap: 10, padding: '8px 0', fontSize: 14, cursor: 'pointer' }}>
-                <input type="radio" name={`${m.id}-${i}`} checked={answers[i] === j} disabled={!!result}
-                  onChange={() => setAnswers(a => ({ ...a, [i]: j }))} />
-                {o}
-              </label>
-            ))}
-          </div>
-          {result && (
-            <div style={{ fontSize: 13, marginTop: 8, color: result.feedback[i].correct ? '#1e7a34' : '#c22' }}>
-              {result.feedback[i].correct ? 'Goed. ' : 'Niet goed. '}{result.feedback[i].explain}
-            </div>
-          )}
-        </fieldset>
-      ))}
-
-      {result && (
-        <div style={{ ...card, textAlign: 'center' }}>
-          <div style={{ fontSize: 18, fontWeight: 700 }}>{result.score} van {result.total} goed</div>
-          <div style={{ ...muted, margin: '6px 0 12px' }}>
-            {result.passed ? (m.practical ? 'Geslaagd. Vraag nu een collega om de praktijk af te tekenen.' : 'Geslaagd.') : 'Nog niet gehaald. Lees de lessen nog eens door en probeer opnieuw.'}
-          </div>
-          {result.passed
-            ? <button style={btn(true)} onClick={onBack}>Terug naar de modules</button>
-            : <button style={btn(true)} onClick={() => { setResult(null); setAnswers({}); setStep(0) }}>Opnieuw</button>}
-        </div>
-      )}
-
-      {error && <div style={{ color: '#c22', fontSize: 13, marginBottom: 12 }}>{error}</div>}
-
-      {!result && (
-        <div style={{ display: 'flex', gap: 8 }}>
-          {step > 0 && <button style={btn(false)} onClick={() => setStep(step - 1)}>Vorige</button>}
-          {!quiz && (!hasQuiz && step === m.lessons.length - 1
-            ? <button style={btn(true)} onClick={onBack}>Klaar</button>
-            : <button style={btn(true)} onClick={() => setStep(step + 1)}>{step === m.lessons.length - 1 ? 'Naar de quiz' : 'Volgende'}</button>)}
-          {quiz && <button style={{ ...btn(true), opacity: complete && !busy ? 1 : .4 }} disabled={!complete || busy} onClick={submit}>Inleveren</button>}
-        </div>
-      )}
+      {error && <div className="ac-feedback bad" style={{ marginBottom: 12 }}>{error}</div>}
+      <div className="ac-nav">
+        {step > 0 && !result && <button type="button" className="ac-btn ghost" onClick={() => setStep(step - 1)}>Vorige</button>}
+        {s.kind !== 'quiz' && step < screens.length - 1 && <button type="button" className="ac-btn" disabled={open > 0} onClick={() => setStep(step + 1)}>Verder</button>}
+        {s.kind !== 'quiz' && step === screens.length - 1 && <button type="button" className="ac-btn" onClick={() => { storage.set(key, 0); onBack() }}>Klaar</button>}
+        {s.kind === 'quiz' && !result && <button type="button" className="ac-btn" disabled={!complete || busy} onClick={submit}>Inleveren</button>}
+        {result && !result.passed && <button type="button" className="ac-btn" onClick={() => { setResult(null); setAnswers({}); setStep(0) }}>Opnieuw</button>}
+        {result?.passed && <button type="button" className="ac-btn" onClick={onBack}>Terug naar de cursussen</button>}
+        {open > 0 && <span className="ac-muted">{s.kind === 'part' ? `Nog ${open} oefening${open > 1 ? 'en' : ''} te doen` : 'Beantwoord eerst alle vragen goed'}</span>}
+      </div>
     </div>
+  )
+}
+
+function AddEmployee({ onAdd, busy }) {
+  const [name, setName] = useState('')
+  const [email, setEmail] = useState('')
+  return (
+    <form className="ac-card" onSubmit={async e => { e.preventDefault(); if (await onAdd(name, email)) { setName(''); setEmail('') } }}>
+      <h2 style={{ fontSize: 18 }}>Medewerker uitnodigen</h2>
+      <div className="ac-nav">
+        <input className="ac-input" required placeholder="Naam" value={name} onChange={e => setName(e.target.value)} />
+        <input className="ac-input" required type="email" placeholder="E-mailadres" value={email} onChange={e => setEmail(e.target.value)} />
+        <button type="submit" className="ac-btn" disabled={busy}>{busy ? 'Bezig…' : 'Uitnodigen'}</button>
+      </div>
+      <p className="ac-muted" style={{ margin: '10px 0 0' }}>De medewerker krijgt twee mails en kiest zelf een wachtwoord. Een privéadres mag ook.</p>
+    </form>
   )
 }
 
 function Team({ modules, me }) {
   const [team, setTeam] = useState(null)
-  const [error, setError] = useState(null)
-  const load = () => api.academyTeam().then(setTeam).catch(e => setError(e.message))
+  const [msg, setMsg] = useState(null)
+  const [busy, setBusy] = useState(false)
+  const load = () => api.academyTeam().then(setTeam).catch(e => setMsg({ text: e.message }))
   useEffect(() => { load() }, [])
 
-  async function toggle(person, m, signed) {
-    setError(null)
-    try { await api.academySignoff(person.id, m.id, signed); await load() }
-    catch (e) { setError(e.message) }
+  async function run(fn, ok) {
+    setMsg(null); setBusy(true)
+    try { await fn(); await load(); if (ok) setMsg({ ok: true, text: ok }); return true }
+    catch (e) { setMsg({ text: e.message }); await load(); return false }
+    finally { setBusy(false) }
   }
 
-  if (!team) return <div style={muted}>{error || 'Laden…'}</div>
+  if (!team) return <div className="ac-muted">{msg?.text || 'Laden…'}</div>
   return (
     <div>
-      {error && <div style={{ color: '#c22', fontSize: 13, marginBottom: 12 }}>{error}</div>}
-      {team.map(p => (
-        <div key={p.id} style={card}>
-          <div style={{ fontWeight: 700 }}>{p.name || p.email}</div>
-          <div style={{ ...muted, marginBottom: 8 }}>{p.email}</div>
+      {msg && <div className={`ac-feedback ${msg.ok ? 'good' : 'bad'}`} style={{ marginBottom: 12 }}>{msg.text}</div>}
+      <AddEmployee busy={busy} onAdd={(n, e) => run(() => api.academyAdd(n, e), `Uitnodiging verstuurd naar ${e}`)} />
+      {team.map(p => {
+        const o = onboarding(modules, p.progress)
+        return (
+        <div key={p.id} className="ac-card">
+          <div className="ac-nav" style={{ justifyContent: 'space-between' }}>
+            <div><b>{p.name || p.email}</b><div className="ac-muted">{p.email}{p.invited ? ' · uitnodiging nog niet geaccepteerd' : ''}</div></div>
+            <button type="button" className="ac-btn ghost" onClick={() => {
+              if (window.confirm(`Welkomstmail en cursusuitnodiging sturen naar ${p.email}?`)) run(() => api.academyInvite(p.id), `Mails verstuurd naar ${p.email}`)
+            }}>{p.welcomed_at ? 'Opnieuw mailen' : 'Stuur welkomstmail'}</button>
+            {p.id !== me && (
+              <button type="button" className="ac-btn ghost" onClick={() => {
+                if (window.confirm(`Toegang tot de Academy intrekken voor ${p.email}?`)) run(() => api.academyRemove(p.id), 'Toegang ingetrokken')
+              }}>Verwijderen</button>
+            )}
+          </div>
+          <div className="ac-bar"><i style={{ width: `${o.pct}%` }} /></div>
+          <div className="ac-muted">Onboarding {o.pct}% · {o.done} van {o.total} cursussen afgerond</div>
           {modules.map(m => {
             const pr = p.progress[m.id]
             return (
-              <div key={m.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '8px 0', borderTop: '1px solid #f2f2f7' }}>
+              <div key={m.id} className="ac-nav" style={{ justifyContent: 'space-between', padding: '8px 0', borderTop: '1px solid #f2f2f7', marginTop: 8 }}>
                 <span style={{ fontSize: 14 }}>{m.title}</span>
-                <span style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                  <Badge ok={pr.passed}>{pr.passed ? 'Quiz gehaald' : pr.score === null ? 'Nog niet gedaan' : `${pr.score}/${pr.total}`}</Badge>
-                  {p.id !== me && m.practical && <label style={{ ...muted, display: 'flex', gap: 6, cursor: 'pointer' }} title={m.practical}>
-                    <input type="checkbox" checked={!!pr.signed_by} onChange={e => toggle(p, m, e.target.checked)} />
-                    {pr.signed_by ? `Praktijk: ${pr.signed_by}` : 'Praktijk aftekenen'}
-                  </label>}
+                <span className="ac-nav">
+                  <span className={`ac-badge ${pr.passed ? 'good' : ''}`}>{pr.passed ? 'Toets gehaald' : pr.score === null ? 'Nog niet gedaan' : `${pr.score}/${pr.total}`}</span>
+                  {p.id !== me && m.practical && (
+                    <label className="ac-muted" title={m.practical} style={{ cursor: 'pointer' }}>
+                      <input type="checkbox" checked={!!pr.signed_by} onChange={e => { const on = e.target.checked; run(() => api.academySignoff(p.id, m.id, on)) }} />{' '}
+                      {pr.signed_by ? `Praktijk: ${pr.signed_by}` : 'Praktijk aftekenen'}
+                    </label>
+                  )}
                 </span>
               </div>
             )
           })}
         </div>
-      ))}
+        )
+      })}
     </div>
   )
+}
+
+/** Zodra de Academy een eigen adres heeft, stuurt het portaal daarheen door. */
+export function PortalAcademy() {
+  const [access, setAccess] = useState(null)
+  useEffect(() => { api.academyAccess().then(setAccess).catch(() => setAccess({ url: '' })) }, [])
+  useEffect(() => { if (access?.url) window.location.replace(access.url) }, [access])
+  if (!access || access.url) return null
+  return <Academy />
 }
 
 export default function Academy({ standalone, onLogout }) {
@@ -146,52 +240,63 @@ export default function Academy({ standalone, onLogout }) {
   const load = () => api.academy().then(setData).catch(e => setError(e.message))
   useEffect(() => { load() }, [])
 
-  const module = data?.modules.find(m => m.id === open)
+  const course = data?.modules.find(m => m.id === open)
   const testable = data ? data.modules.filter(m => m.questions.length) : []
-  const done = testable.filter(m => data.progress[m.id].passed && (!m.practical || data.progress[m.id].signed_by)).length
+  const plan = data ? onboarding(data.modules, data.progress) : null
 
   return (
-    <div className={standalone ? undefined : 'academy-in-portal'} style={{ maxWidth: 720, margin: '0 auto', padding: '24px 16px 48px' }}>
-      <style>{`@media (max-width: 768px) { .academy-in-portal { padding-top: 68px !important } }`}</style>
+    <div className={`ac ${standalone ? '' : 'in-portal'}`}>
       {standalone && (
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 24 }}>
-          <div style={{ fontWeight: 800, letterSpacing: '-0.02em' }}>MIXMATE <span style={{ color: '#6e6e73', fontWeight: 600 }}>Academy</span></div>
-          <button style={btn(false)} onClick={onLogout}>Uitloggen</button>
+        <div className="ac-nav" style={{ justifyContent: 'space-between', marginBottom: 20 }}>
+          <b>MIXMATE <span style={{ color: '#6e6e73' }}>Academy</span></b>
+          <button type="button" className="ac-btn ghost" onClick={onLogout}>Uitloggen</button>
         </div>
       )}
+      {error && <div className="ac-card">{error}</div>}
+      {!data && !error && <div className="ac-muted">Laden…</div>}
 
-      {error && <div style={card}>{error}</div>}
-      {!data && !error && <div style={muted}>Laden…</div>}
+      {course && <Course module={course} onBack={() => setOpen(null)} onDone={load} />}
 
-      {data && module && (
-        <Module module={module} progress={data.progress[module.id]} onBack={() => setOpen(null)} onDone={load} />
-      )}
-
-      {data && !module && (
+      {data && !course && (
         <>
-          <h1 style={{ fontSize: 28, fontWeight: 700, margin: '0 0 4px' }}>Academy</h1>
-          <div style={{ ...muted, marginBottom: 16 }}>Proefversie · {done} van {testable.length} modules met quiz afgerond</div>
+          <div className="ac-hero ac-enter">
+            <div>
+              <h1>MIXMATE Academy</h1>
+              <p>Welkom bij Team MIXMATE. Dit is je onboardingsprogramma.</p>
+              <div className="ac-bar light"><i style={{ width: `${plan.pct}%` }} /></div>
+              {plan.next && <button type="button" className="ac-btn light" onClick={() => setOpen(plan.next.id)}>Ga verder: {plan.next.title}</button>}
+            </div>
+            <div style={{ textAlign: 'center' }}><div className="ac-big">{plan.pct}%</div><p>{plan.done} van {plan.total} afgerond</p></div>
+          </div>
           {data.is_manager && (
-            <div style={{ display: 'flex', gap: 8, marginBottom: 16 }}>
-              <button style={btn(tab === 'mine')} onClick={() => setTab('mine')}>Mijn modules</button>
-              <button style={btn(tab === 'team')} onClick={() => setTab('team')}>Team</button>
+            <div className="ac-nav">
+              <button type="button" className={`ac-btn ${tab === 'mine' ? '' : 'ghost'}`} onClick={() => setTab('mine')}>Cursussen</button>
+              <button type="button" className={`ac-btn ${tab === 'team' ? '' : 'ghost'}`} onClick={() => setTab('team')}>Team</button>
             </div>
           )}
-          {tab === 'team' ? <Team modules={testable} me={data.me} /> : data.modules.map(m => {
-            const pr = data.progress[m.id]
-            return (
-              <div key={m.id} style={card}>
-                <div style={{ fontSize: 18, fontWeight: 700 }}>{m.title}</div>
-                <div style={{ ...muted, margin: '4px 0 12px' }}>{m.summary} · ongeveer {m.minutes} min</div>
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
-                  <Badge ok={pr.passed}>{!m.questions.length ? 'In opbouw' : pr.passed ? '✓ Quiz gehaald' : 'Quiz open'}</Badge>
-                  {m.practical && <Badge ok={!!pr.signed_by}>{pr.signed_by ? `✓ Praktijk afgetekend door ${pr.signed_by}` : 'Praktijk nog niet afgetekend'}</Badge>}
-                </div>
-                {m.practical && <div style={{ ...muted, marginBottom: 12 }}>Praktijk: {m.practical}</div>}
-                <button style={btn(true)} onClick={() => setOpen(m.id)}>{pr.passed ? 'Nog eens bekijken' : 'Start'}</button>
+          {tab === 'team' ? <div style={{ marginTop: 16 }}><Team modules={testable} me={data.me} /></div> : PHASES.map(([title, ids]) => (
+            <div key={title}>
+              <div className="ac-section">{title}</div>
+              <div className="ac-grid">
+                {ids.map((id, n) => {
+                  const m = data.modules.find(x => x.id === id)
+                  if (!m) return null
+                  const pr = data.progress[id]
+                  return (
+                    <button key={id} type="button" className="ac-course ac-enter" style={{ animationDelay: `${n * .05}s` }} onClick={() => setOpen(id)}>
+                      <span className="ac-cover" style={{ background: `linear-gradient(135deg,${COVER[n % COVER.length]})` }}>{m.title}</span>
+                      <span className="ac-body">
+                        <small>{m.summary}</small>
+                        <small>{m.parts.length} onderdelen · ca. {m.minutes} min</small>
+                        <span className={`ac-badge ${pr.passed ? 'good' : ''}`}>{!m.questions.length ? 'In opbouw' : pr.passed ? '✓ Gehaald' : 'Te doen'}</span>
+                        {pr.signed_by && <span className="ac-badge good">✓ Praktijk: {pr.signed_by}</span>}
+                      </span>
+                    </button>
+                  )
+                })}
               </div>
-            )
-          })}
+            </div>
+          ))}
         </>
       )}
     </div>

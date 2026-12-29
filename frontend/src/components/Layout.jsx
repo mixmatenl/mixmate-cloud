@@ -1,3 +1,4 @@
+import { api } from '../api.js'
 import React, { useState, useEffect } from 'react'
 import { useNavigate, useLocation } from 'react-router-dom'
 
@@ -168,6 +169,8 @@ export default function Layout({ user, onLogout, children }) {
   const location   = useLocation()
   const [mobileOpen, setMobileOpen] = useState(false)
   const path = location.pathname
+  const [academy, setAcademy] = useState(null)   // { staff, url }; met een url staat de Academy niet meer in het portaal
+  useEffect(() => { api.academyAccess().then(setAcademy).catch(() => {}) }, [user?.email])
 
   // 5. Mobile: sluit sidebar bij elke navigatie
   useEffect(() => { setMobileOpen(false) }, [location.pathname, location.search])
@@ -314,7 +317,7 @@ export default function Layout({ user, onLogout, children }) {
       })()}
 
       {/* Ook voor medewerkers zonder beheerdersrechten */}
-      {user?.email?.toLowerCase().endsWith('@mixmate.nl') && (
+      {academy?.staff && !academy.url && (
         <NavSection label="Medewerkers">
           <NavRow active={path === '/academy'} to="/academy" icon={Icons.check} label="Academy" />
         </NavSection>
