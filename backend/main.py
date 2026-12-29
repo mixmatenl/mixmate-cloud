@@ -32,6 +32,10 @@ import httpx
 import jwt
 import boto3
 from botocore.exceptions import ClientError
+try:
+    from .academy_content import MODULES as ACADEMY_MODULES
+except ImportError:
+    from academy_content import MODULES as ACADEMY_MODULES
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 # ── Database ──────────────────────────────────────────────────────────────────
@@ -159,6 +163,24 @@ class FinanceVatDraft(SQLModel, table=True):
     data_json: str = "{}"
     updated_by: str = ""
     updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+class AcademyResult(SQLModel, table=True):
+    """Beste quizresultaat per medewerker en module van de Academy."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    customer_id: int = Field(index=True, foreign_key="customer.id")
+    module_id: str
+    score: int = 0
+    total: int = 0
+    passed: bool = False
+    updated_at: datetime = Field(default_factory=datetime.utcnow)
+
+class AcademySignoff(SQLModel, table=True):
+    """Praktijkaftekening: een beheerder bevestigt dat de handeling is voorgedaan."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    customer_id: int = Field(index=True, foreign_key="customer.id")
+    module_id: str
+    signed_by: str = ""
+    signed_at: datetime = Field(default_factory=datetime.utcnow)
 
 class FinanceAttachment(SQLModel, table=True):
     """Bonnetje/factuur bij een FinanceEntry. Bewust in de database (achter inlog) en niet in /uploads (publiek)."""
@@ -4137,6 +4159,116 @@ FINANCE_EMAILS = [e.strip().lower() for e in os.getenv("FINANCE_EMAILS", "r.mull
 FINANCE_TYPES = {"investering", "prive"}
 FINANCE_VAT_RATES = {0.0, 9.0, 21.0}
 FINANCE_MAX_FILE = 10 * 1024 * 1024
+
+# ── Academy (e-learning voor medewerkers) ─────────────────────────────────────
+
+ACADEMY_EMAILS = {e.strip().lower() for e in os.getenv("ACADEMY_EMAILS", "").split(",") if e.strip()}
+
+def _is_staff(c: Customer) -> bool:
+    email = (c.email or "").lower()
+    return bool(c.email_verified) and (email.endswith("@mixmate.nl") or email in ACADEMY_EMAILS)
+
+def _academy_user(customer_id: int, db: Session) -> Customer:
+    c = db.get(Customer, customer_id)
+    if not c or not _is_staff(c):
+        raise HTTPException(status_code=403, detail="De Academy is alleen voor medewerkers van MIXMATE")
+    return c
+
+def _academy_manager(customer_id: int, db: Session) -> Customer:
+    c = _academy_user(customer_id, db)
+    if c.email.lower() not in ADMIN_EMAILS:
+        raise HTTPException(status_code=403, detail="Geen beheerderstoegang")
+    return c
+
+def _academy_module(module_id: str) -> dict:
+    for m in ACADEMY_MODULES:
+        if m["id"] == module_id:
+            return m
+    raise HTTPException(status_code=404, detail="Module niet gevonden")
+
+def _academy_progress(customer_id: int, db: Session) -> dict:
+    results = db.exec(select(AcademyResult).where(AcademyResult.customer_id == customer_id)).all()
+    signs = db.exec(select(AcademySignoff).where(AcademySignoff.customer_id == customer_id)).all()
+    out = {m["id"]: {"score": None, "total": len(m["questions"]), "passed": False, "signed_by": None} for m in ACADEMY_MODULES}
+    for r in results:
+        if r.module_id in out:
+            out[r.module_id].update(score=r.score, passed=r.passed)
+    for sig in signs:
+        if sig.module_id in out:
+            out[sig.module_id]["signed_by"] = sig.signed_by
+    return out
+
+def _academy_pilot_lesson(db: Session) -> list:
+    """De actieve pilotaanbieding komt rechtstreeks uit het portaal, zodat de les niet veroudert."""
+    offer = db.exec(select(PilotOffer).where(PilotOffer.is_active == True)).first()
+    if not offer:
+        points = ["Er is op dit moment geen actieve pilotaanbieding. Beloof een klant geen prijs of voorwaarden."]
+    else:
+        points = [f"{offer.title}: € {offer.price:.2f}".replace(".", ",")]
+        points += json.loads(offer.conditions) if offer.conditions else []
+        if offer.extra_info:
+            points.append(offer.extra_info)
+    return [{"title": "De huidige aanbieding", "points": list(dict.fromkeys(points))}]
+
+@app.get("/api/academy")
+def academy_overview(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    c = _academy_user(customer_id, db)
+    modules = [{
+        **{k: m[k] for k in ("id", "title", "minutes", "summary", "practical")},
+        "lessons": m["lessons"] + (_academy_pilot_lesson(db) if m["id"] == "pilot" else []),
+        "questions": [{"q": q["q"], "options": q["options"]} for q in m["questions"]],
+    } for m in ACADEMY_MODULES]
+    return {"me": c.id, "modules": modules, "progress": _academy_progress(c.id, db), "is_manager": c.email.lower() in ADMIN_EMAILS}
+
+@app.post("/api/academy/{module_id}/quiz")
+def academy_quiz(module_id: str, body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    c = _academy_user(customer_id, db)
+    m = _academy_module(module_id)
+    if not m["questions"]:
+        raise HTTPException(status_code=400, detail="Deze module heeft nog geen quiz")
+    answers = body.get("answers")
+    if not isinstance(answers, list) or len(answers) != len(m["questions"]) or any(type(a) is not int for a in answers):
+        raise HTTPException(status_code=400, detail="Beantwoord alle vragen")
+    feedback = [{"correct": a == q["answer"], "explain": q["explain"]} for a, q in zip(answers, m["questions"])]
+    score, total = sum(f["correct"] for f in feedback), len(m["questions"])
+    passed = score / total >= m["pass_ratio"]
+    row = db.exec(select(AcademyResult).where(AcademyResult.customer_id == c.id, AcademyResult.module_id == module_id)).first()
+    if not row:
+        row = AcademyResult(customer_id=c.id, module_id=module_id)
+    if row.total == 0 or score >= row.score:
+        row.score, row.total, row.updated_at = score, total, datetime.utcnow()
+    row.passed = row.passed or passed      # een behaalde module blijft behaald
+    db.add(row)
+    db.commit()
+    # Uitleg bij een fout antwoord pas na slagen, anders is de quiz over te typen
+    if not passed:
+        feedback = [{"correct": f["correct"], "explain": f["explain"] if f["correct"] else None} for f in feedback]
+    return {"score": score, "total": total, "passed": passed, "feedback": feedback}
+
+@app.get("/api/academy/team")
+def academy_team(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    _academy_manager(customer_id, db)
+    people = [c for c in db.exec(select(Customer).order_by(Customer.name)).all() if _is_staff(c)]
+    return [{"id": c.id, "name": c.name, "email": c.email, "progress": _academy_progress(c.id, db)} for c in people]
+
+@app.post("/api/academy/signoff")
+def academy_signoff(body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    manager = _academy_manager(customer_id, db)
+    m = _academy_module(body.get("module_id") or "")
+    person = db.get(Customer, body.get("customer_id") or 0)
+    if not person or not _is_staff(person):
+        raise HTTPException(status_code=404, detail="Medewerker niet gevonden")
+    if person.id == manager.id:
+        raise HTTPException(status_code=400, detail="Je kunt jezelf niet aftekenen")
+    rows = db.exec(select(AcademySignoff).where(AcademySignoff.customer_id == person.id, AcademySignoff.module_id == m["id"])).all()
+    if body.get("signed"):
+        if not rows:
+            db.add(AcademySignoff(customer_id=person.id, module_id=m["id"], signed_by=manager.name or manager.email))
+    else:
+        for r in rows:
+            db.delete(r)
+    db.commit()
+    return {"ok": True}
 
 def _finance_user(customer_id: int, db: Session) -> Customer:
     c = db.get(Customer, customer_id)

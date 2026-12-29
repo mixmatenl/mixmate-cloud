@@ -313,6 +313,13 @@ export default function Layout({ user, onLogout, children }) {
         )
       })()}
 
+      {/* Ook voor medewerkers zonder beheerdersrechten */}
+      {user?.email?.toLowerCase().endsWith('@mixmate.nl') && (
+        <NavSection label="Medewerkers">
+          <NavRow active={path === '/academy'} to="/academy" icon={Icons.check} label="Academy" />
+        </NavSection>
+      )}
+
       </div>{/* einde scrollbare sectie */}
 
       <div style={{ padding: '0 10px 12px', flexShrink: 0 }}>
