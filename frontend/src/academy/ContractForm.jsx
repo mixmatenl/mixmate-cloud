@@ -19,7 +19,8 @@ const FIELDS = [
   ['commission', 'Bonus of provisie (volledige zin, mag leeg)', 'text'],
   ['cao', 'Cao (leeg = geen cao)', 'text'],
 ]
-const OPTIONAL = ['end_date', 'commission', 'cao']
+const PERSONAL = ['name', 'birth_date', 'address']          // leeg = de medewerker vult het zelf in
+const OPTIONAL = ['end_date', 'commission', 'cao', ...PERSONAL]
 
 export default function ContractForm({ personId, personName, onSent }) {
   const [f, setF] = useState(() => ({ ...Object.fromEntries(FIELDS.map(([k, , , d]) => [k, d || ''])), name: personName || '' }))
@@ -45,7 +46,7 @@ export default function ContractForm({ personId, personName, onSent }) {
       <b>Arbeidsovereenkomst opstellen</b>
       {FIELDS.map(([k, label, type, , options]) => (
         <label key={k} style={{ display: 'block' }}>
-          <span className="ac-muted">{label}</span>
+          <span className="ac-muted">{label}{PERSONAL.includes(k) ? ' — leeg laten mag, de medewerker vult het dan zelf in' : ''}</span>
           {type === 'select'
             ? <select className="ac-input" value={f[k]} onChange={set(k)}>{options.map(o => <option key={o}>{o}</option>)}</select>
             : <input className="ac-input" type={type} value={f[k]} onChange={set(k)} />}

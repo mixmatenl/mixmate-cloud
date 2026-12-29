@@ -35,9 +35,9 @@ import jwt
 import boto3
 from botocore.exceptions import ClientError
 try:
-    from .employment_contract import build_sections, render_pdf, ContractError
+    from .employment_contract import build_sections, render_pdf, ContractError, missing, check_personal
 except ImportError:
-    from employment_contract import build_sections, render_pdf, ContractError
+    from employment_contract import build_sections, render_pdf, ContractError, missing, check_personal
 try:
     from .academy_content import MODULES as ACADEMY_MODULES
 except ImportError:
@@ -4530,7 +4530,12 @@ def _doc_for(doc_id: int, user: Customer, db: Session) -> EmployeeDocument:
 def _doc_dict(d: EmployeeDocument) -> dict:
     return {**{k: getattr(d, k) for k in ("id", "title", "filename", "needs_signature", "uploaded_by", "uploaded_at",
                                            "viewed_at", "signed_at", "signed_name", "sha256")},
-            "sections": json.loads(d.contract)["sections"] if d.contract else None}
+            "sections": json.loads(d.contract)["sections"] if d.contract else None,
+            "missing": _missing_details(d)}
+
+def _missing_details(d: EmployeeDocument) -> list:
+    c = json.loads(d.contract) if d.contract else {}
+    return missing(c["fields"]) if "fields" in c else []
 
 def _documents_of(person_id: int, db: Session) -> list:
     rows = db.exec(select(EmployeeDocument).where(EmployeeDocument.customer_id == person_id)
@@ -4607,7 +4612,7 @@ async def create_contract(person_id: int, body: ContractIn, customer_id: int = D
     if body.preview:
         return Response(data, media_type="application/pdf", headers={"Cache-Control": "private, no-store"})
     return await _store_document(db, hr, person, title, "arbeidsovereenkomst.pdf", data, True,
-                                 json.dumps({"sections": sections, "offered": offered}, ensure_ascii=False))
+                                 json.dumps({"sections": sections, "offered": offered, "fields": body.fields}, ensure_ascii=False))
 
 @app.get("/api/academy/documents/{doc_id}/file")
 def document_file(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
@@ -4660,9 +4665,33 @@ def _own_open_document(doc_id: int, user: Customer, db: Session) -> EmployeeDocu
         raise HTTPException(status_code=400, detail="Open en lees eerst het document")
     return doc
 
+@app.post("/api/academy/documents/{doc_id}/details")
+def fill_details(doc_id: int, body: dict, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    """De medewerker vult de opengelaten persoonsgegevens in; alleen die, de arbeidsvoorwaarden staan vast."""
+    doc = _own_open_document(doc_id, _academy_user(customer_id, db), db)
+    todo = _missing_details(doc)
+    if not todo:
+        raise HTTPException(status_code=400, detail="Er is niets meer in te vullen")
+    c = json.loads(doc.contract)
+    try:
+        c["fields"].update({k: check_personal(k, body.get(k)) for k in todo})
+        c["sections"] = build_sections(c["fields"])
+    except ContractError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    data = render_pdf(doc.title, c["sections"], c["offered"])
+    row = db.get(EmployeeDocumentData, doc.id)
+    row.data = data
+    doc.contract, doc.sha256 = json.dumps(c, ensure_ascii=False), hashlib.sha256(data).hexdigest()
+    db.add(row)
+    db.add(doc)
+    db.commit()
+    return _doc_dict(doc)
+
 @app.post("/api/academy/documents/{doc_id}/start")
 def start_signing(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
     doc = _own_open_document(doc_id, _academy_user(customer_id, db), db)
+    if _missing_details(doc):
+        raise HTTPException(status_code=400, detail="Vul eerst je gegevens in")
     if not doc.viewed_at:
         doc.viewed_at = datetime.utcnow()
         db.add(doc)
@@ -4674,6 +4703,8 @@ async def sign_document(doc_id: int, body: dict, request: Request,
                         customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
     user = _academy_user(customer_id, db)
     doc = _own_open_document(doc_id, user, db)
+    if _missing_details(doc):
+        raise HTTPException(status_code=400, detail="Vul eerst je gegevens in")
     age = _ticket_age(body.get("ticket"), doc)
     if age is None or not SIGN_MIN_SECONDS <= age <= SIGN_MAX_SECONDS:
         raise HTTPException(status_code=400, detail="De identiteitscontrole is verlopen. Begin opnieuw.")

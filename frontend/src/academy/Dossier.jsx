@@ -25,6 +25,33 @@ function useViewer(onError, onOpened) {
   return [open, view]
 }
 
+const DETAILS = { name: ['Voornamen en achternaam, zoals op je ID', 'text'], birth_date: ['Geboortedatum', 'date'], address: ['Adres, postcode en woonplaats', 'text'] }
+
+function DetailsForm({ doc, onSaved }) {
+  const [values, setValues] = useState({})
+  const [error, setError] = useState(null)
+  const [busy, setBusy] = useState(false)
+  async function submit(e) {
+    e.preventDefault(); setBusy(true); setError(null)
+    try { await api.fillDetails(doc.id, values); await onSaved() }
+    catch (err) { setError(err.message) } finally { setBusy(false) }
+  }
+  return (
+    <form className="ac-box" onSubmit={submit}>
+      <b>Vul eerst je gegevens in</b>
+      <span className="ac-muted">Ze komen in het contract. Daarna kun je het lezen en ondertekenen. Klopt er iets niet in de rest van het contract, meld het bij je leidinggevende.</span>
+      {doc.missing.map(k => (
+        <label key={k} style={{ display: 'block' }}>
+          <span className="ac-muted">{DETAILS[k][0]}</span>
+          <input className="ac-input" type={DETAILS[k][1]} required value={values[k] || ''} onChange={e => setValues({ ...values, [k]: e.target.value })} />
+        </label>
+      ))}
+      {error && <div className="ac-feedback bad">{error}</div>}
+      <button type="submit" className="ac-btn" disabled={busy}>{busy ? 'Bezig…' : 'Opslaan en contract lezen'}</button>
+    </form>
+  )
+}
+
 function Proof({ data, onClose }) {
   return (
     <div className="ac-card ac-enter">
@@ -111,7 +138,8 @@ export default function Dossier({ personId, personName }) {
               <button type="button" className="ac-btn ghost" onClick={() => { if (window.confirm(`“${d.title}” verwijderen?`)) api.deleteDocument(d.id).then(load).catch(e => fail(e.message)) }}>Verwijderen</button>
             )}
           </div>
-          {signing === d.id && !d.signed_at && <SignFlow doc={d} onSigned={() => { setSigning(null); setMsg({ ok: true, text: 'Ondertekend. Je vindt het bewijs bij het document.' }); load() }} />}
+          {signing === d.id && !d.signed_at && !personId && d.missing?.length > 0 && <DetailsForm doc={d} onSaved={load} />}
+          {signing === d.id && !d.signed_at && !(d.missing?.length > 0) && <SignFlow key={d.sha256} doc={d} onSigned={() => { setSigning(null); setMsg({ ok: true, text: 'Ondertekend. Je vindt het bewijs bij het document.' }); load() }} />}
         </div>
       ))}
       {viewer}

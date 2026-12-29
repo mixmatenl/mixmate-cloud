@@ -156,6 +156,7 @@ export const api = {
   myDocuments:    ()                               => req('GET',  '/api/academy/documents'),
   teamDocuments:  (personId)                       => req('GET',  `/api/academy/team/${personId}/documents`),
   signDocument:   (id, data)                       => req('POST', `/api/academy/documents/${id}/sign`, data),
+  fillDetails:    (id, data)                       => req('POST', `/api/academy/documents/${id}/details`, data),
   startSigning:   (id)                             => req('POST', `/api/academy/documents/${id}/start`, {}),
   previewContract: async (personId, data) => {
     const res = await fetch(`${BASE}/api/academy/team/${personId}/contract`, { method: 'POST',

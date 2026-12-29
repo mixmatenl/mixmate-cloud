@@ -7,6 +7,24 @@ from fpdf import FPDF
 
 REQUIRED = ("employer", "kvk", "name", "birth_date", "address", "function", "manager", "start_date",
             "hours_per_week", "salary_month", "holiday_days", "pension")
+# Persoonsgegevens die de werkgever leeg mag laten; de medewerker vult ze dan zelf in vóór het tekenen.
+PERSONAL = ("name", "birth_date", "address")
+BLANK = "[door de werknemer in te vullen]"
+
+
+def missing(f: dict) -> list:
+    return [k for k in PERSONAL if not str(f.get(k) or "").strip()]
+
+
+def check_personal(k: str, value: str) -> str:
+    value = " ".join(str(value or "").split())[:200]
+    if k == "name" and len(value.split()) < 2:
+        raise ContractError("Vul je voornaam en achternaam in")
+    if k == "birth_date" and not date(1920, 1, 1) <= _day(value) < date.today():
+        raise ContractError("Controleer je geboortedatum")
+    if k == "address" and len(value) < 8:
+        raise ContractError("Vul je volledige adres en woonplaats in")
+    return value
 
 
 class ContractError(ValueError):
@@ -38,7 +56,7 @@ def _months_later(d: date, months: int) -> date:
 def build_sections(f: dict) -> list:
     """[{title, paragraphs}] — controleert ook de wettelijke grenzen die hier makkelijk misgaan."""
     v = {k: str(f.get(k) or "").strip() for k in REQUIRED + ("end_date", "trial_months", "commission", "cao")}
-    if any(not v[k] for k in REQUIRED):
+    if any(not v[k] for k in REQUIRED if k not in PERSONAL):
         raise ContractError("Vul alle verplichte velden in")
     try:
         hours = float(v["hours_per_week"].replace(",", "."))
@@ -108,7 +126,7 @@ def build_sections(f: dict) -> list:
                                     "Op deze overeenkomst is Nederlands recht van toepassing."]),
     ]
     intro = ("Partijen", [f"Werkgever: {v['employer']}, Nijenkerckestraat 14, 7482 ZZ Haaksbergen, KvK {v['kvk']}.",
-                          f"Werknemer: {v['name']}, geboren op {_nl(_day(v['birth_date']))}, wonende te {v['address']}.",
+                          f"Werknemer: {v['name'] or BLANK}, geboren op {_nl(_day(v['birth_date'])) if v['birth_date'] else BLANK}, wonende te {v['address'] or BLANK}.",
                           "Zij sluiten de volgende arbeidsovereenkomst."])
     return [{"title": t, "paragraphs": p} for t, p in [intro, *s]]
 
