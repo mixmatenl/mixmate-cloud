@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../api.js'
 import Block, { INTERACTIVE } from '../academy/Blocks.jsx'
+import Dossier from '../academy/Dossier.jsx'
 import '../academy/academy.css'
 
 // Het onboardingsprogramma, in de volgorde waarin een nieuwe medewerker het doorloopt
 const PHASES = [
-  ['Fase 1 · Veilig aan de slag', ['welkom', 'schoonmaken', 'mate1']],
-  ['Fase 2 · Alle machines', ['mate1-co2', 'mate1-pro', 'mate2', 'mate2-pro']],
+  ['Fase 1 · Je eerste dag', ['welkom', 'schoonmaken']],
+  ['Fase 2 · Onze machines', ['mate1', 'mate1-co2', 'mate1-pro', 'mate2', 'mate2-pro']],
   ['Fase 3 · Verkopen', ['verkoopmethodes', 'sales', 'bijverkoop', 'pilot', 'cijfers']],
 ]
 const isDone = (m, pr) => pr.passed && (!m.practical || !!pr.signed_by)
@@ -162,10 +163,11 @@ function AddEmployee({ onAdd, busy }) {
   )
 }
 
-function Team({ modules, me }) {
+function Team({ modules, me, isHr }) {
   const [team, setTeam] = useState(null)
   const [msg, setMsg] = useState(null)
   const [busy, setBusy] = useState(false)
+  const [dossier, setDossier] = useState(null)
   const load = () => api.academyTeam().then(setTeam).catch(e => setMsg({ text: e.message }))
   useEffect(() => { load() }, [])
 
@@ -196,6 +198,12 @@ function Team({ modules, me }) {
               }}>Verwijderen</button>
             )}
           </div>
+          {isHr && (
+            <button type="button" className="ac-btn ghost" style={{ marginTop: 10 }} onClick={() => setDossier(dossier === p.id ? null : p.id)}>
+              {dossier === p.id ? 'Dossier sluiten' : 'Contract en documenten'}
+            </button>
+          )}
+          {isHr && dossier === p.id && <Dossier personId={p.id} personName={p.name || p.email} />}
           <div className="ac-bar"><i style={{ width: `${o.pct}%` }} /></div>
           <div className="ac-muted">Onboarding {o.pct}% · {o.done} van {o.total} cursussen afgerond</div>
           {modules.map(m => {
@@ -268,13 +276,15 @@ export default function Academy({ standalone, onLogout }) {
             </div>
             <div style={{ textAlign: 'center' }}><div className="ac-big">{plan.pct}%</div><p>{plan.done} van {plan.total} afgerond</p></div>
           </div>
-          {data.is_manager && (
+          {(
             <div className="ac-nav">
               <button type="button" className={`ac-btn ${tab === 'mine' ? '' : 'ghost'}`} onClick={() => setTab('mine')}>Cursussen</button>
-              <button type="button" className={`ac-btn ${tab === 'team' ? '' : 'ghost'}`} onClick={() => setTab('team')}>Team</button>
+              <button type="button" className={`ac-btn ${tab === 'docs' ? '' : 'ghost'}`} onClick={() => setTab('docs')}>Mijn dossier</button>
+              {data.is_manager && <button type="button" className={`ac-btn ${tab === 'team' ? '' : 'ghost'}`} onClick={() => setTab('team')}>Team</button>}
             </div>
           )}
-          {tab === 'team' ? <div style={{ marginTop: 16 }}><Team modules={testable} me={data.me} /></div> : PHASES.map(([title, ids]) => (
+          {tab === 'docs' ? <div style={{ marginTop: 16 }}><Dossier /></div>
+            : tab === 'team' ? <div style={{ marginTop: 16 }}><Team modules={testable} me={data.me} isHr={data.is_hr} /></div> : PHASES.map(([title, ids]) => (
             <div key={title}>
               <div className="ac-section">{title}</div>
               <div className="ac-grid">

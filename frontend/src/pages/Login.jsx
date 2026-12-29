@@ -14,6 +14,7 @@ export default function Login({ onLogin }) {
   const [challenge,  setChallenge]  = useState('')
   const [tfaMethod,  setTfaMethod]  = useState('totp')
   const [setupToken, setSetupToken] = useState('')
+  const [appRequired, setAppRequired] = useState(false)
   const [enroll,     setEnroll]     = useState(null) // { qr, manual_key, enroll_token }
 
   const [invite, setInvite] = useState('')
@@ -55,7 +56,7 @@ export default function Login({ onLogin }) {
         ? 'We hebben een 6-cijferige inlogcode naar je e-mailadres gestuurd. Controleer ook je spam.'
         : null)
     } else if (r.twofa_setup_required) {
-      setSetupToken(r.setup_token); setEnroll(null); setMode('twofachoose'); setInfo(null)
+      setSetupToken(r.setup_token); setAppRequired(!!r.app_required); setEnroll(null); setMode('twofachoose'); setInfo(null)
     } else {
       onLogin(r.token, { name: r.name, email: r.email, must_change_password: !!r.must_change_password })
     }
@@ -170,11 +171,15 @@ export default function Login({ onLogin }) {
               {loading ? 'Bezig...' : 'Instellen met authenticator-app'}
             </button>
             <div className="text-[11px] text-gray-400 text-center -mt-2">Aanbevolen · werkt met Microsoft Authenticator</div>
+            {appRequired
+              ? <div className="text-xs text-gray-500 text-center">Als medewerker van MIXMATE is een authenticator-app verplicht.</div>
+              : <>
             <button type="button" onClick={chooseEmail} disabled={loading}
               className="w-full border border-gray-200 text-gray-700 rounded-lg py-3 text-sm font-medium disabled:opacity-50 hover:bg-gray-50 transition-colors">
               Overslaan — kies 2FA via e-mail
             </button>
             <div className="text-[11px] text-gray-400 text-center -mt-2">Je krijgt bij elke login een code per mail</div>
+              </>}
           </div>
         )}
 

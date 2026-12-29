@@ -185,6 +185,29 @@ class AcademySignoff(SQLModel, table=True):
     signed_by: str = ""
     signed_at: datetime = Field(default_factory=datetime.utcnow)
 
+class EmployeeDocument(SQLModel, table=True):
+    """Contract of ander document in het dossier van een medewerker, met bewijs van ondertekening."""
+    id: Optional[int] = Field(default=None, primary_key=True)
+    customer_id: int = Field(index=True, foreign_key="customer.id")
+    title: str
+    filename: str = ""
+    sha256: str = ""                      # vingerafdruk van het bestand zoals het is ondertekend
+    needs_signature: bool = True
+    uploaded_by: str = ""
+    uploaded_at: datetime = Field(default_factory=datetime.utcnow)
+    viewed_at: Optional[datetime] = None
+    signed_at: Optional[datetime] = None
+    signed_name: str = ""
+    signed_email: str = ""
+    signature_png: str = ""
+    signed_ip: str = ""
+    signed_agent: str = ""
+
+class EmployeeDocumentData(SQLModel, table=True):
+    """Bestandsinhoud; in de database (achter inlog), niet in /uploads (publiek)."""
+    document_id: int = Field(primary_key=True, foreign_key="employeedocument.id")
+    data: bytes = Field(sa_column=Column(LargeBinary))
+
 class FinanceAttachment(SQLModel, table=True):
     """Bonnetje/factuur bij een FinanceEntry. Bewust in de database (achter inlog) en niet in /uploads (publiek)."""
     entry_id: int = Field(primary_key=True, foreign_key="financeentry.id")
@@ -990,10 +1013,15 @@ async def _auth_gate(customer: Customer, db: Session) -> dict:
     if customer.twofa_method == "totp" and customer.twofa_secret:
         return _challenge_response(customer)
     if customer.twofa_method == "email":
+        # Medewerkers die nog een mailcode gebruiken, bevestigen die eerst en stellen daarna de app in
         if not _rate_limited(f"2fa-mail:{customer.id}", 5):
             await _send_twofa_email(customer, db)
         return _challenge_response(customer)
-    return {"twofa_setup_required": True, "setup_token": _tfa_token(customer.id, "setup", 15), "email": customer.email}
+    return _setup_response(customer)
+
+def _setup_response(customer: Customer) -> dict:
+    return {"twofa_setup_required": True, "setup_token": _tfa_token(customer.id, "setup", 15),
+            "email": customer.email, "app_required": _is_staff(customer)}
 
 def _finish_login(customer: Customer, db: Session) -> dict:
     customer.last_login = datetime.utcnow()
@@ -1050,6 +1078,8 @@ async def twofa_use_email(body: dict, db: Session = Depends(get_session)):
     customer = db.get(Customer, cid)
     if not customer:
         raise HTTPException(status_code=401, detail="Sessie verlopen — log opnieuw in")
+    if _is_staff(customer):
+        raise HTTPException(status_code=403, detail="Voor medewerkers is een authenticator-app verplicht")
     customer.twofa_method = "email"
     customer.twofa_secret = None
     customer.twofa_last_step = 0
@@ -1077,6 +1107,10 @@ def twofa_verify(body: dict, db: Session = Depends(get_session)):
             raise HTTPException(status_code=400, detail="Ongeldige of verlopen code")
         customer.twofa_code_hash = None
         customer.twofa_code_expires = None
+        if _is_staff(customer):          # voor medewerkers is de authenticator-app verplicht
+            db.add(customer)
+            db.commit()
+            return _setup_response(customer)
     else:
         raise HTTPException(status_code=401, detail="Sessie verlopen — log opnieuw in")
     return _finish_login(customer, db)
@@ -4246,20 +4280,82 @@ def _academy_public(m: dict, db: Session) -> dict:
         "questions": [{"q": q["q"], "options": q["options"]} for q in m["questions"]],
     }
 
+def _mail_h(text: str) -> str:
+    return f"<h3 style='margin:28px 0 8px;font-size:16px;font-weight:700;color:#1d1d1f;'>{text}</h3>"
+
+def _mail_p(text: str) -> str:
+    return f"<p style='margin:0 0 14px;font-size:14px;color:#48484a;line-height:1.7;'>{text}</p>"
+
+def _mail_list(items: list, ordered: bool = False) -> str:
+    tag = "ol" if ordered else "ul"
+    lis = "".join(f"<li style='margin-bottom:8px;'>{i}</li>" for i in items)
+    return f"<{tag} style='margin:0 0 14px;padding-left:20px;font-size:14px;color:#48484a;line-height:1.7;'>{lis}</{tag}>"
+
+def _mail_title(text: str) -> str:
+    return f"<h2 style='margin:0 0 16px;font-size:24px;font-weight:700;color:#1d1d1f;letter-spacing:-0.5px;'>{text}</h2>"
+
 async def _send_academy_mails(customer: Customer, db: Session) -> bool:
     name = html_lib.escape((customer.name or "").split(" ")[0] or "collega")
-    h2 = "<h2 style='margin:0 0 10px;font-size:22px;font-weight:700;color:#1d1d1f;'>"
-    p = "<p style='margin:0 0 20px;font-size:14px;color:#6e6e73;line-height:1.6;'>"
-    if customer.email_verified:
-        action = _email_button(_academy_link(), "Naar de Academy →")
-    else:
-        action = (f"{p}Kies eerst je wachtwoord. Deze link is 7 dagen geldig.</p>"
-                  + _email_button(_invite_link(customer), "Kies je wachtwoord →"))
-    welcome = (f"{h2}Welkom bij Team MIXMATE!</h2>{p}Hallo {name}, wat leuk dat je erbij bent. "
-               "Je onboardingsprogramma staat in de MIXMATE Academy.</p>" + action)
-    course = (f"{h2}Er staat een academycursus voor je klaar</h2>{p}Hallo {name}, je onboarding begint met spoelen en hygiëne "
-              "en de cocktailmachines. Je kunt tussendoor stoppen en later verdergaan.</p>"
-              + _email_button(_academy_link(), "Start je cursus →"))
+    email = html_lib.escape(customer.email)
+    new = not customer.email_verified
+    action = _email_button(_invite_link(customer), "Account aanmaken →") if new else _email_button(_academy_link(), "Naar de Academy →")
+
+    account_steps = [
+        "Installeer eerst een authenticator-app op je telefoon. Wij raden <b>Microsoft Authenticator</b> aan; die vind je gratis in de App Store (iPhone) of Google Play (Android).",
+        (f"Klik op de knop onderaan deze mail en kies een eigen wachtwoord van minimaal 8 tekens. Je logt in met <b>{email}</b>. Deze link is 7 dagen geldig." if new
+         else f"Je hebt al een account. Log in met <b>{email}</b> en je eigen wachtwoord."),
+        "Kies <b>Instellen met authenticator-app</b>. Op het scherm verschijnt een QR-code.",
+        "Open Microsoft Authenticator, tik op <b>+</b>, kies <b>Ander account</b> en scan de QR-code.",
+        "Vul de 6-cijferige code uit de app in. Vanaf nu vraagt MIXMATE bij het inloggen om zo'n code.",
+    ]
+    welcome = (
+        _mail_title("Welkom bij Team MIXMATE!")
+        + _mail_p(f"Beste {name},")
+        + _mail_p("Van harte welkom. We zijn blij dat je ons team komt versterken. In deze mail lees je wie we zijn, "
+                  "hoe je je account aanmaakt en wat je de eerste tijd kunt verwachten. Neem even de tijd om hem rustig door te lezen.")
+        + _mail_h("Waar we voor staan")
+        + _mail_p("MIXMATE maakt cocktailmachines die achter de bar staan en door de bartender worden bediend. "
+                  "Horeca is een vak met veel druk. Waar we kunnen, maken we die druk kleiner: onze machines bieden gemak en rust.")
+        + _mail_p("We vinden het belangrijk onze klanten goed te helpen, met alles. We denken mee en zorgen dat ze altijd op weg kunnen met de machine. "
+                  "Dat verwachten we ook van elkaar: een vraag stellen is nooit een probleem.")
+        + _mail_h("Je account aanmaken")
+        + _mail_list(account_steps, ordered=True)
+        + _mail_h("Een authenticator-app is verplicht")
+        + _mail_p("Binnen MIXMATE is inloggen met een authenticator-app verplicht. Je krijgt toegang tot gegevens van klanten en tot je eigen personeelsdossier, "
+                  "en die willen we goed beschermen. Een wachtwoord alleen is daarvoor niet genoeg.")
+        + _mail_list(["Deel je wachtwoord en je codes nooit, ook niet met een collega.",
+                      "Krijg je een onbekend verzoek om in te loggen of een code door te geven? Meld het bij je leidinggevende.",
+                      "Nieuwe telefoon of app kwijt? Vraag je leidinggevende om je tweestapsverificatie te laten herstellen."])
+        + _mail_h("Je contract en documenten")
+        + _mail_p("In de Academy vind je onder <b>Mijn dossier</b> je documenten. Staat je contract klaar, dan krijg je daarvan een aparte mail. "
+                  "Lees het rustig door en stel gerust vragen voordat je ondertekent. Ondertekenen doe je online, met je handtekening en een code uit je authenticator-app.")
+        + _mail_h("Je aanspreekpunt")
+        + _mail_p("Je aanspreekpunt is je directe leidinggevende: Henk, Robin of Benjamin. Bij hen kun je terecht met al je vragen.")
+        + action
+        + _mail_p("We wensen je een heel goede start.<br><br>Met hartelijke groet,<br>Team MIXMATE")
+    )
+    course = (
+        _mail_title("Er staat een academycursus voor je klaar")
+        + _mail_p(f"Beste {name},")
+        + _mail_p("In de MIXMATE Academy staat je persoonlijke onboardingsprogramma klaar. Je leert er onze machines, onze werkwijze en het verkoopvak bij MIXMATE kennen.")
+        + _mail_h("Je programma")
+        + _mail_list(["<b>Fase 1, je eerste dag:</b> welkom bij MIXMATE en spoelen en hygiëne.",
+                      "<b>Fase 2, onze machines:</b> een cursus per model, van de MATE 1 tot de MATE 2 PRO.",
+                      "<b>Fase 3, verkopen:</b> verkoopmethodes, salesinstructies, bijverkoop, het pilotprogramma en de cijfers waarop we sturen."])
+        + _mail_h("Zo werkt een cursus")
+        + _mail_list(["Je begint met een introductie: wat ga je leren.",
+                      "Daarna volg je de onderdelen, met uitleg, tekeningen en oefeningen. Na een onderdeel beantwoord je een paar vragen.",
+                      "Je sluit af met een samenvatting en een toets over alles. Niet gehaald? Lees het terug en probeer het opnieuw.",
+                      "Bij de machines hoort ook praktijk. Een beheerder tekent af dat je de handelingen zelf kunt uitvoeren.",
+                      "Je hoeft niet alles in één keer te doen. Je kunt stoppen en later verdergaan."])
+        + _mail_h("Onze tips")
+        + _mail_list(["Begin met spoelen en hygiëne. Die moet je foutloos halen.",
+                      "Volg een machinecursus met de machine in de buurt, zodat je meteen kunt kijken en proberen.",
+                      "Schrijf je vragen op en bespreek ze met je leidinggevende."])
+        + _mail_p("Inloggen doe je met je wachtwoord en een code uit je authenticator-app.")
+        + _email_button(_academy_link(), "Start je onboarding →")
+        + _mail_p("Veel plezier en succes!<br><br>Team MIXMATE")
+    )
     ok1 = await _resend(customer.email, "Welkom bij Team MIXMATE!", _email_html(welcome))
     ok2 = await _resend(customer.email, "Er staat een academycursus voor je klaar", _email_html(course))
     if ok1 and ok2:
@@ -4272,7 +4368,7 @@ async def _send_academy_mails(customer: Customer, db: Session) -> bool:
 def academy_overview(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
     c = _academy_user(customer_id, db)
     return {"me": c.id, "modules": [_academy_public(m, db) for m in ACADEMY_MODULES],
-            "progress": _academy_progress(c.id, db), "is_manager": c.email.lower() in ADMIN_EMAILS}
+            "progress": _academy_progress(c.id, db), "is_manager": c.email.lower() in ADMIN_EMAILS, "is_hr": _is_hr(c)}
 
 @app.get("/api/academy/access")
 def academy_access(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
@@ -4392,6 +4488,154 @@ def academy_signoff(body: dict, customer_id: int = Depends(verify_token), db: Se
     else:
         for r in rows:
             db.delete(r)
+    db.commit()
+    return {"ok": True}
+
+# ── Personeelsdossier: documenten en contract ondertekenen ────────────────────
+
+# Wie contracten mag uploaden en van iedereen mag inzien. Bewust krapper dan ADMIN_EMAILS (geen gedeelde mailbox).
+HR_EMAILS = {e.strip().lower() for e in os.getenv("HR_EMAILS", "r.muller@mixmate.nl,h.louwrink@mixmate.nl").split(",") if e.strip()}
+DOC_MAX_BYTES = 10 * 1024 * 1024
+
+def _is_hr(c: Customer) -> bool:
+    return _is_staff(c) and c.email.lower() in HR_EMAILS
+
+def _hr_user(customer_id: int, db: Session) -> Customer:
+    c = _academy_user(customer_id, db)
+    if not _is_hr(c):
+        raise HTTPException(status_code=403, detail="Geen toegang tot personeelsdossiers")
+    return c
+
+def _doc_for(doc_id: int, user: Customer, db: Session) -> EmployeeDocument:
+    doc = db.get(EmployeeDocument, doc_id)
+    if not doc or (doc.customer_id != user.id and not _is_hr(user)):
+        raise HTTPException(status_code=404, detail="Document niet gevonden")
+    return doc
+
+def _doc_dict(d: EmployeeDocument) -> dict:
+    return {k: getattr(d, k) for k in ("id", "title", "filename", "needs_signature", "uploaded_by", "uploaded_at",
+                                        "viewed_at", "signed_at", "signed_name", "sha256")}
+
+def _documents_of(person_id: int, db: Session) -> list:
+    rows = db.exec(select(EmployeeDocument).where(EmployeeDocument.customer_id == person_id)
+                   .order_by(EmployeeDocument.uploaded_at.desc())).all()
+    return [_doc_dict(d) for d in rows]
+
+@app.get("/api/academy/documents")
+def my_documents(customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    return _documents_of(_academy_user(customer_id, db).id, db)
+
+@app.get("/api/academy/team/{person_id}/documents")
+def team_documents(person_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    _hr_user(customer_id, db)
+    return _documents_of(person_id, db)
+
+@app.post("/api/academy/team/{person_id}/documents")
+async def upload_document(person_id: int, file: UploadFile = File(...), title: str = "", sign: bool = True,
+                          customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    hr = _hr_user(customer_id, db)
+    person = db.get(Customer, person_id)
+    if not person or not (_is_staff(person) or person.employee_status == "active"):
+        raise HTTPException(status_code=404, detail="Medewerker niet gevonden")
+    data = await file.read(DOC_MAX_BYTES + 1)
+    if len(data) > DOC_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Het bestand is groter dan 10 MB")
+    if not data.startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Upload een PDF-bestand")
+    filename = re.sub(r"[^\w. -]", "_", Path(file.filename or "document.pdf").name)[:120]
+    doc = EmployeeDocument(customer_id=person.id, title=(title.strip() or filename)[:120], filename=filename,
+                           sha256=hashlib.sha256(data).hexdigest(), needs_signature=sign, uploaded_by=hr.name or hr.email)
+    db.add(doc)
+    db.commit()
+    db.refresh(doc)
+    db.add(EmployeeDocumentData(document_id=doc.id, data=data))
+    db.commit()
+    first = html_lib.escape((person.name or "").split(" ")[0] or "collega")
+    body = (_mail_title("Er staat een document voor je klaar")
+            + _mail_p(f"Beste {first},")
+            + _mail_p(f"In je personeelsdossier staat een nieuw document: <b>{html_lib.escape(doc.title)}</b>.")
+            + (_mail_p("Dit document vraagt om je handtekening.") + _mail_list([
+                   "Log in op de Academy en open <b>Mijn dossier</b>.",
+                   "Open het document en lees het helemaal door. Heb je vragen, stel ze eerst aan je leidinggevende.",
+                   "Ben je akkoord? Zet je handtekening en bevestig met een code uit je authenticator-app."], ordered=True)
+               if sign else _mail_p("Je kunt het inzien onder <b>Mijn dossier</b>. Ondertekenen is niet nodig."))
+            + _mail_p("Om je privacy te beschermen sturen we het document zelf niet mee in deze mail.")
+            + _email_button(_academy_link(), "Naar mijn dossier →")
+            + _mail_p("Met vriendelijke groet,<br>Team MIXMATE"))
+    mailed = await _resend(person.email, "Er staat een document voor je klaar — MIXMATE", _email_html(body))
+    return {**_doc_dict(doc), "mailed": mailed}
+
+@app.get("/api/academy/documents/{doc_id}/file")
+def document_file(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    user = _academy_user(customer_id, db)
+    doc = _doc_for(doc_id, user, db)
+    row = db.get(EmployeeDocumentData, doc.id)
+    if not row:
+        raise HTTPException(status_code=404, detail="Bestand niet gevonden")
+    if doc.customer_id == user.id and not doc.viewed_at:
+        doc.viewed_at = datetime.utcnow()
+        db.add(doc)
+        db.commit()
+    return Response(row.data, media_type="application/pdf", headers={
+        "Content-Disposition": "inline", "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store"})
+
+@app.post("/api/academy/documents/{doc_id}/sign")
+async def sign_document(doc_id: int, body: dict, request: Request,
+                        customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    user = _academy_user(customer_id, db)
+    doc = db.get(EmployeeDocument, doc_id)
+    if not doc or doc.customer_id != user.id:        # alleen de medewerker zelf tekent, ook HR niet namens
+        raise HTTPException(status_code=404, detail="Document niet gevonden")
+    if not doc.needs_signature or doc.signed_at:
+        raise HTTPException(status_code=400, detail="Dit document hoeft niet (meer) ondertekend te worden")
+    if not doc.viewed_at:
+        raise HTTPException(status_code=400, detail="Open en lees eerst het document")
+    name = (body.get("name") or "").strip()[:120]
+    signature = body.get("signature") or ""
+    if len(name) < 3 or body.get("agree") is not True:
+        raise HTTPException(status_code=400, detail="Vul je volledige naam in en bevestig dat je akkoord bent")
+    if not signature.startswith("data:image/png;base64,") or not 500 < len(signature) < 300_000:
+        raise HTTPException(status_code=400, detail="Zet je handtekening in het vak")
+    if user.twofa_method != "totp" or not user.twofa_secret:
+        raise HTTPException(status_code=400, detail="Stel eerst je authenticator-app in (Account → Tweestapsverificatie)")
+    _twofa_try_limit(user.id)
+    step = _totp_match(user.twofa_secret, body.get("code"), user.twofa_last_step)
+    if step is None:
+        raise HTTPException(status_code=400, detail="De code uit je authenticator-app klopt niet of is al gebruikt. Wacht op de volgende code.")
+    user.twofa_last_step = step
+    doc.signed_at, doc.signed_name, doc.signed_email = datetime.utcnow(), name, user.email
+    doc.signature_png, doc.signed_ip = signature, _client_ip(request)
+    doc.signed_agent = (request.headers.get("user-agent") or "")[:300]
+    db.add(user)
+    db.add(doc)
+    db.commit()
+    note = (_mail_title("Document ondertekend")
+            + _mail_p(f"<b>{html_lib.escape(name)}</b> heeft <b>{html_lib.escape(doc.title)}</b> ondertekend.")
+            + _email_button(_academy_link(), "Bekijken →"))
+    await _resend(sorted(HR_EMAILS), f"Ondertekend: {doc.title}", _email_html(note))
+    return _doc_dict(doc)
+
+@app.get("/api/academy/documents/{doc_id}/proof")
+def document_proof(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    doc = _doc_for(doc_id, _academy_user(customer_id, db), db)
+    if not doc.signed_at:
+        raise HTTPException(status_code=400, detail="Nog niet ondertekend")
+    return {**_doc_dict(doc), "signed_email": doc.signed_email, "signature": doc.signature_png,
+            "signed_ip": doc.signed_ip, "signed_agent": doc.signed_agent}
+
+@app.delete("/api/academy/documents/{doc_id}")
+def delete_document(doc_id: int, customer_id: int = Depends(verify_token), db: Session = Depends(get_session)):
+    _hr_user(customer_id, db)
+    doc = db.get(EmployeeDocument, doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document niet gevonden")
+    if doc.signed_at:
+        raise HTTPException(status_code=400, detail="Een ondertekend document kan niet worden verwijderd")
+    row = db.get(EmployeeDocumentData, doc.id)
+    if row:
+        db.delete(row)
+        db.commit()
+    db.delete(doc)
     db.commit()
     return {"ok": True}
 

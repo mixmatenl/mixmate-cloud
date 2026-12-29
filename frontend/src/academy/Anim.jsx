@@ -40,6 +40,8 @@ const MODELS = {
   mate1:      { name: 'MATE.1',     cols: 8, rows: 2, co2: false },
   'mate1-co2':{ name: 'MATE.1 + CO2', cols: 8, rows: 2, co2: true },
   'mate1-pro':{ name: 'MATE.1 PRO', cols: 16, rows: 2, co2: true },
+  mate2:      { name: 'MATE 2',     cols: 8, rows: 2, co2: true },
+  'mate2-pro':{ name: 'MATE 2 PRO', cols: 16, rows: 2, co2: false },
 }
 
 export default function Anim({ name }) {

@@ -153,6 +153,24 @@ export const api = {
   academyAdd:     (name, email)                    => req('POST', '/api/academy/employees', { name, email }),
   academyRemove:  (id)                             => req('DELETE', `/api/academy/employees/${id}`),
   acceptInvite:   (token, password)                => req('POST', '/api/auth/accept-invite', { token, password }),
+  myDocuments:    ()                               => req('GET',  '/api/academy/documents'),
+  teamDocuments:  (personId)                       => req('GET',  `/api/academy/team/${personId}/documents`),
+  signDocument:   (id, data)                       => req('POST', `/api/academy/documents/${id}/sign`, data),
+  documentProof:  (id)                             => req('GET',  `/api/academy/documents/${id}/proof`),
+  deleteDocument: (id)                             => req('DELETE', `/api/academy/documents/${id}`),
+  documentFile:   async (id) => {
+    const res = await fetch(`${BASE}/api/academy/documents/${id}/file`, { headers: { Authorization: `Bearer ${localStorage.getItem('mm_token')}` } })
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || 'Openen is niet gelukt')
+    return res.blob()
+  },
+  uploadDocument: async (personId, file, title, sign) => {
+    const form = new FormData(); form.append('file', file)
+    const res = await fetch(`${BASE}/api/academy/team/${personId}/documents?title=${encodeURIComponent(title)}&sign=${sign}`,
+      { method: 'POST', headers: { Authorization: `Bearer ${localStorage.getItem('mm_token')}` }, body: form })
+    const data = await res.json().catch(() => ({}))
+    if (!res.ok) throw new Error(data.detail || 'Uploaden is niet gelukt')
+    return data
+  },
   academyInvite:  (customer_id)                    => req('POST', '/api/academy/invite', { customer_id }),
   academyTeam:    ()                               => req('GET',  '/api/academy/team'),
   academySignoff: (customer_id, module_id, signed) => req('POST', '/api/academy/signoff', { customer_id, module_id, signed }),
